@@ -1,0 +1,2649 @@
+'use strict';
+/* =========================================================
+   工事写真 v008 — 黒板付き撮影 PWA（外部ライブラリなし）
+   データはこの端末のブラウザ内（IndexedDB）に保存する。
+   v002：黒板セット（左右スワイプで切替）・測点送り（上下スワイプ）・撮影直後の取り消し
+   v003：横向き撮影・4:3固定・Googleドライブ自動バックアップ（GAS経由）
+   v004：撮影後の黒板の修正（撮影時と同じ位置に描き直す）
+   v005：縦向きでも撮影（写真は横長4:3のまま）・黒板は右下に固定・黒板の候補と黒板セットを工事ごとに持つ
+   v006：黒板の大きさを「中・小」から選べる（端末ごと。最初は中）
+   v007：ZIPの取り込み（複数の端末の写真を1つの工事にまとめる）・写真の整理（写真帳の選択・並べ替え・工種などの一括変更）
+   v008：ドライブから写真を取り込む（スマホ→ドライブ→パソコンの一方通行。送信済みの写真の黒板は、パソコンで直す）。ZIPの取り込みはやめた
+   ========================================================= */
+
+const APP_VERSION = 'v008';
+// 黒板は写真の右下の隅に固定（v005）。幅は写真の幅に対する割合、高さはその3/4
+// v006：大きさは端末ごとに「中（33%）」「小（27%）」から選ぶ。v005までは40%
+const BOARD_SIZES = { mid: { w: 0.33, label: '中' }, small: { w: 0.27, label: '小' } };
+const BOARD_SIZE_DEFAULT = 'mid';
+const BOARD_MARGIN = 0.012;
+function boardW() { return (BOARD_SIZES[S.boardSize] || BOARD_SIZES[BOARD_SIZE_DEFAULT]).w; }
+function fixedBoardPos() {
+  const bw = boardW();
+  const hf = bw * 0.75 * (4 / 3); // 写真の高さに対する黒板の高さの割合（写真は4:3）
+  return { x: 1 - bw - BOARD_MARGIN, y: 1 - hf - BOARD_MARGIN * (4 / 3), w: bw };
+}
+async function setBoardSize(key) {
+  if (!BOARD_SIZES[key]) return;
+  S.boardSize = key;
+  await kvSet('boardSize', key);
+  S.boardPos = fixedBoardPos();
+  layoutStage();
+  renderBoardPreview();
+}
+const ASPECT = 4 / 3;              // 写真の比率（横:縦）
+const SYNC_DELAY_AFTER_SHOT = 8000; // 撮影後、取り消しの猶予（6秒）が過ぎてから送る
+const SYNC_INTERVAL = 120000;       // 2分ごとに未送信を確認
+const PRESET_KEYS = ['kousyu', 'syubetsu', 'saibetsu', 'contractor', 'note']; // 黒板セットに含める項目（測点は別に送る）
+const BOARD_RATIO = 0.75;   // 黒板の 高さ / 幅
+const OUT_LONG = 1600;      // 保存画像の長辺(px)
+const THUMB_LONG = 320;     // サムネイルの長辺(px)
+const JPEG_Q = 0.88;
+const WARN_DAYS = 3;        // 未書き出しの警告を出す日数
+const FIELD_LABELS = { kousyu: '工種', syubetsu: '種別', saibetsu: '細別', sokuten: '測点', contractor: '施工者', note: '備考' };
+const LEVEL_NAMES = ['工種', '種別', '細別'];
+const HEADER_WORDS = ['工種', '種別', '細別', '測点', '施工者', '備考', '名前', '値', '項目'];
+
+const S = {
+  db: null, projects: [], photos: [], currentId: null,
+  masters: null, board: null, boardPos: null, lastExportAt: 0,
+  view: 'camera', stream: null, camStarting: false, torch: false,
+  mode: 'live', still: null, stillUrl: null, stillDate: null,
+  busy: false, sheets: [], thumbCache: new Map(), photoFilter: '',
+  presets: [], presetIdx: -1, autoNext: false,
+  dropped: [], gasOld: false, // ドライブ取り込み（v008）：取り込み後に削除した写真のid／GASが古い版か
+  organize: false, sel: new Set(), drag: null, // 写真の整理（v007）
+  backup: { url: '', key: '', enabled: false }, settingsDirty: false, syncing: false, syncTimer: null,
+  syncState: { text: '未設定', cls: '', detail: '' }, lastSyncAt: 0,
+};
+
+/* ---------------- 小物 ---------------- */
+const $ = (sel, root = document) => root.querySelector(sel);
+function el(tag, attrs = {}, ...children) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k === 'class') e.className = v;
+    else if (k === 'text') e.textContent = v;
+    else if (k.startsWith('on') && typeof v === 'function') e.addEventListener(k.slice(2), v);
+    else if (k === 'style') e.style.cssText = v;
+    else e.setAttribute(k, v === true ? '' : v);
+  }
+  for (const c of children.flat()) {
+    if (c == null || c === false) continue;
+    e.append(c.nodeType ? c : document.createTextNode(String(c)));
+  }
+  return e;
+}
+const pad = (n, l = 2) => String(n).padStart(l, '0');
+const fmtDate = d => `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())}`;
+const fmtDateTime = d => `${fmtDate(d)} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+const stamp = d => `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+function fmtSize(b) {
+  if (b == null) return '不明';
+  if (b < 1024 * 1024) return Math.max(1, Math.round(b / 1024)) + ' KB';
+  if (b < 1024 * 1024 * 1024) return (b / 1024 / 1024).toFixed(1) + ' MB';
+  return (b / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+}
+let toastTimer = null;
+function toast(msg, ms = 2400) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.classList.remove('hidden');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.add('hidden'), ms);
+}
+
+/* ---------------- データベース（IndexedDB） ---------------- */
+function openDB() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open('kojiphoto', 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains('projects')) db.createObjectStore('projects', { keyPath: 'id' });
+      if (!db.objectStoreNames.contains('photos')) {
+        const s = db.createObjectStore('photos', { keyPath: 'id' });
+        s.createIndex('projectId', 'projectId');
+      }
+      if (!db.objectStoreNames.contains('images')) db.createObjectStore('images');
+      if (!db.objectStoreNames.contains('thumbs')) db.createObjectStore('thumbs');
+      if (!db.objectStoreNames.contains('kv')) db.createObjectStore('kv');
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+    req.onblocked = () => reject(new Error('別のタブでこのアプリが開かれています。閉じてから開き直してください。'));
+  });
+}
+function txRun(stores, mode, fn) {
+  return new Promise((resolve, reject) => {
+    const tx = S.db.transaction(stores, mode);
+    let out;
+    const r = fn(tx);
+    if (r && typeof r === 'object' && 'onsuccess' in r) r.onsuccess = () => { out = r.result; };
+    tx.oncomplete = () => resolve(out);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('保存が中断されました（容量不足の可能性があります）'));
+  });
+}
+const dbGet = (store, key) => txRun(store, 'readonly', tx => tx.objectStore(store).get(key));
+const dbAll = store => txRun(store, 'readonly', tx => tx.objectStore(store).getAll());
+const dbPut = (store, val, key) => txRun(store, 'readwrite', tx => key === undefined ? tx.objectStore(store).put(val) : tx.objectStore(store).put(val, key));
+const kvGet = k => dbGet('kv', k);
+const kvSet = (k, v) => dbPut('kv', v, k);
+
+/* ---------------- 初期データ ---------------- */
+function defaultMasters() {
+  const t = (name, ...children) => ({ name, children: children.map(c => typeof c === 'string' ? { name: c, children: [] } : c) });
+  return {
+    kousyu: [
+      t('着工前・完成', '着工前', '完成'),
+      t('道路土工', t('掘削工', '掘削', '運搬'), t('路体盛土工', '盛土', '締固め'), '路床盛土工'),
+      t('舗装工', '舗装準備工', t('アスファルト舗装工', '下層路盤工', '上層路盤工', '表層工')),
+      t('排水構造物工', '側溝工', '集水桝工', '管渠工'),
+      t('構造物撤去工', '構造物取壊し工', '運搬処理工'),
+      t('仮設工', '交通管理工', '仮囲い'),
+      t('安全管理', '安全訓練', 'KY活動'),
+    ],
+    sokuten: ['No.0', 'No.1', 'No.2', 'No.3', 'No.4', 'No.5'],
+    contractor: [],
+    note: ['着工前', '施工中', '完成', '出来形確認', '品質確認', '材料検収'],
+  };
+}
+const emptyBoard = () => ({ kousyu: '', syubetsu: '', saibetsu: '', sokuten: '', contractor: '', note: '' });
+function normalizeTree(arr, depth = 0) {
+  return (Array.isArray(arr) ? arr : [])
+    .filter(n => n && n.name)
+    .map(n => ({ name: String(n.name), children: depth < 2 ? normalizeTree(n.children, depth + 1) : [] }));
+}
+function normalizeMasters(m) {
+  m = m || {};
+  const list = a => (Array.isArray(a) ? a : []).map(String).filter(Boolean);
+  return { kousyu: normalizeTree(m.kousyu), sokuten: list(m.sokuten), contractor: list(m.contractor), note: list(m.note) };
+}
+function findNode(tree, names) {
+  let arr = tree, node = null;
+  for (const n of names) {
+    node = (arr || []).find(x => x.name === n);
+    if (!node) return null;
+    arr = node.children;
+  }
+  return node;
+}
+const countNodes = arr => (arr || []).reduce((s, n) => s + 1 + countNodes(n.children), 0);
+async function saveMasters() {
+  await kvSet('masters', S.masters);
+  const p = currentProject();
+  if (p) { p.masters = S.masters; await dbPut('projects', p); } // 工事ごとに持つ（v005）
+  renderBoardPreview(); renderCamBars(); markSettingsDirty();
+}
+async function saveBoard() { await kvSet('board', S.board); }
+const currentProject = () => S.projects.find(p => p.id === S.currentId) || null;
+
+/* ---------------- 工事ごとの黒板（v005） ----------------
+   黒板の候補（工種・種別・細別、測点、施工者、備考）と黒板セットは、工事の記録（projects）の中に持つ。
+   S.masters / S.presets は「今選んでいる工事」のものを指す。工事がないときだけ、端末共通（kv）を使う。 */
+const emptyMasters = () => ({ kousyu: [], sokuten: [], contractor: [], note: [] });
+const clone = o => JSON.parse(JSON.stringify(o));
+function loadProjectBoard() {
+  const p = currentProject();
+  if (!p || !p.masters) return;
+  S.masters = normalizeMasters(p.masters);
+  S.presets = normalizePresets(p.presets);
+  S.presetIdx = typeof p.presetIdx === 'number' && p.presetIdx < S.presets.length ? p.presetIdx : -1;
+}
+// v004以前の端末共通の候補を、すべての工事に写す（BL）。元の共通データは消さずに残し、ドライブにも控えを送る
+async function migrateToProjectBoards() {
+  const todo = S.projects.filter(p => !p.masters);
+  if (!todo.length) return false;
+  await kvSet('preMigration', { sent: false, data: {
+    app: 'kojiphoto', type: 'settings', version: 1, appVersion: 'v004', exportedAt: new Date().toISOString(),
+    masters: S.masters, presets: S.presets,
+    projects: S.projects.map(p => ({ id: p.id, name: p.name, place: p.place, contractor: p.contractor, createdAt: p.createdAt })),
+  } });
+  for (const p of todo) {
+    p.masters = clone(S.masters);
+    p.presets = clone(S.presets);
+    p.presetIdx = S.presetIdx;
+    await dbPut('projects', p);
+  }
+  return true;
+}
+
+/* ---------------- 起動 ---------------- */
+async function init() {
+  try {
+    S.db = await openDB();
+  } catch (e) {
+    document.body.innerHTML = '<p style="padding:20px;font-size:18px">データを開けません：' + (e.message || e) + '</p>';
+    return;
+  }
+  const m = await kvGet('masters');
+  S.masters = m ? normalizeMasters(m) : defaultMasters();
+  if (!m) await kvSet('masters', S.masters);
+  S.board = Object.assign(emptyBoard(), (await kvGet('board')) || {});
+  const bs = await kvGet('boardSize');
+  S.boardSize = BOARD_SIZES[bs] ? bs : BOARD_SIZE_DEFAULT;
+  S.boardPos = fixedBoardPos();
+  S.lastExportAt = (await kvGet('lastExportAt')) || 0;
+  S.presets = normalizePresets(await kvGet('presets'));
+  const pi = await kvGet('presetIdx');
+  S.presetIdx = typeof pi === 'number' && pi < S.presets.length ? pi : -1;
+  S.autoNext = !!(await kvGet('autoNext'));
+  S.backup = Object.assign({ url: '', key: '', enabled: false }, (await kvGet('backup')) || {});
+  S.settingsDirty = !!(await kvGet('settingsDirty'));
+  S.lastSyncAt = (await kvGet('lastSyncAt')) || 0;
+  S.dropped = (await kvGet('dropped')) || [];
+  S.deviceName = await kvGet('deviceName');
+  if (!S.deviceName) {
+    S.deviceName = '端末' + Math.random().toString(36).slice(2, 5).toUpperCase();
+    await kvSet('deviceName', S.deviceName);
+  }
+  S.projects = (await dbAll('projects')).sort((a, b) => a.createdAt - b.createdAt);
+  S.photos = await dbAll('photos');
+  S.currentId = await kvGet('currentId');
+  if (!currentProject()) S.currentId = S.projects[0] ? S.projects[0].id : null;
+  const migrated = await migrateToProjectBoards();
+  loadProjectBoard();
+
+  bindUI();
+  renderTop();
+  showView('camera');
+  const linked = await handleSetupLink();
+  if (!S.projects.length && !linked) openProjectEditor(null, true);
+  if (migrated) markSettingsDirty();
+  startSyncLoop();
+
+  if ('serviceWorker' in navigator && window.isSecureContext) {
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+  }
+}
+
+function bindUI() {
+  document.querySelectorAll('#tabbar .tab').forEach(b => b.addEventListener('click', () => showView(b.dataset.view)));
+  $('#projectBtn').addEventListener('click', openProjectPicker);
+  $('#pendingBtn').addEventListener('click', () => showView('export'));
+  $('#backupBtn').addEventListener('click', () => showView('settings'));
+  $('#warnBanner').addEventListener('click', () => showView(driveOnly() ? 'settings' : 'export'));
+  $('#shutterBtn').addEventListener('click', capture);
+  $('#editBoardBtn').addEventListener('click', openBoardEditor);
+  $('#lastThumbBtn').addEventListener('click', () => showView('photos'));
+  $('#fileCamBtn').addEventListener('click', () => $('#fileInput').click());
+  $('#fileInput').addEventListener('change', onFileChosen);
+  $('#stillCancel').addEventListener('click', exitStill);
+  $('#torchBtn').addEventListener('click', toggleTorch);
+  $('#video').addEventListener('loadedmetadata', layoutStage);
+  $('#video').addEventListener('resize', layoutStage);
+  window.addEventListener('resize', layoutStage);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) stopCamera();
+    else if (S.view === 'camera') startCamera();
+  });
+  if (typeof ResizeObserver !== 'undefined') new ResizeObserver(() => layoutStage()).observe($('#camStage'));
+  setupBoardDrag();
+  setupStageSwipe();
+  $('#presetPrev').addEventListener('click', () => stepPreset(-1));
+  $('#presetNext').addEventListener('click', () => stepPreset(1));
+  $('#presetMain').addEventListener('click', openPresetPicker);
+  $('#sokuPrev').addEventListener('click', () => stepSokuten(-1));
+  $('#sokuNext').addEventListener('click', () => stepSokuten(1));
+  $('#sokuMain').addEventListener('click', () => pickField('sokuten'));
+  const an = $('#autoNext');
+  an.checked = S.autoNext;
+  an.addEventListener('change', async () => {
+    S.autoNext = an.checked;
+    await kvSet('autoNext', S.autoNext);
+    toast(S.autoNext ? '撮影するたびに次の測点へ進みます' : '測点は自動で進みません');
+  });
+  $('#undoBtn').addEventListener('click', () => { if (S.undo) S.undo(); });
+  renderCamBars();
+}
+
+/* ---------------- 黒板セット・測点送り（v002） ---------------- */
+function normalizePresets(arr) {
+  return (Array.isArray(arr) ? arr : []).filter(p => p && p.name).map(p => ({
+    id: p.id || uid(), name: String(p.name),
+    board: Object.fromEntries(PRESET_KEYS.map(k => [k, String((p.board && p.board[k]) || '')])),
+  }));
+}
+function autoPresetName(b) {
+  return [b.kousyu, b.saibetsu || b.syubetsu, b.note].filter(Boolean).join('・') || '（空の黒板）';
+}
+// 備考が空の黒板セットは、備考（撮影内容）を問わない。備考は撮るたびに選ぶため（v005）
+const presetMatches = p => !!p && PRESET_KEYS.every(k => (k === 'note' && !p.board.note) || (p.board[k] || '') === (S.board[k] || ''));
+function currentPresetIndex() {
+  if (presetMatches(S.presets[S.presetIdx])) return S.presetIdx;
+  return S.presets.findIndex(presetMatches);
+}
+async function savePresets() {
+  await kvSet('presets', S.presets);
+  await kvSet('presetIdx', S.presetIdx);
+  const p = currentProject();
+  if (p) { p.presets = S.presets; p.presetIdx = S.presetIdx; await dbPut('projects', p); } // 工事ごとに持つ（v005）
+  markSettingsDirty();
+}
+function renderCamBars() {
+  if (!S.board) return;
+  const n = S.presets.length;
+  const ci = currentPresetIndex();
+  const pt = $('#presetText');
+  if (!n) { pt.textContent = '未登録（タップして登録）'; pt.classList.add('off'); }
+  else if (ci < 0) { pt.textContent = 'セット外（手入力）'; pt.classList.add('off'); }
+  else { pt.textContent = `${ci + 1}/${n}　${S.presets[ci].name}`; pt.classList.remove('off'); }
+  $('#presetPrev').disabled = n === 0;
+  $('#presetNext').disabled = n === 0;
+  const st = $('#sokuText');
+  st.textContent = S.board.sokuten || '未選択（タップして選ぶ）';
+  st.classList.toggle('off', !S.board.sokuten);
+  const sn = S.masters.sokuten.length === 0;
+  $('#sokuPrev').disabled = sn;
+  $('#sokuNext').disabled = sn;
+}
+let bigLabelTimer = null;
+function bigLabel(text) {
+  const b = $('#bigLabel');
+  b.textContent = text;
+  b.classList.add('show');
+  clearTimeout(bigLabelTimer);
+  bigLabelTimer = setTimeout(() => b.classList.remove('show'), 1100);
+  if (navigator.vibrate) { try { navigator.vibrate(20); } catch (e) { /* 無視 */ } }
+}
+async function applyPreset(i) {
+  const n = S.presets.length;
+  if (!n) return;
+  i = ((i % n) + n) % n;
+  S.presetIdx = i;
+  const p = S.presets[i];
+  PRESET_KEYS.forEach(k => { if (k === 'note' && !p.board.note) return; S.board[k] = p.board[k] || ''; }); // 備考が空のセットは今の備考を残す
+  await saveBoard();
+  await kvSet('presetIdx', i);
+  const cp = currentProject();
+  if (cp) { cp.presetIdx = i; await dbPut('projects', cp); }
+  renderBoardPreview();
+  renderCamBars();
+  bigLabel(`黒板セット ${i + 1}/${n}\n${p.name}`);
+}
+function stepPreset(d) {
+  if (!S.presets.length) { openPresetPicker(); return; }
+  const ci = currentPresetIndex();
+  applyPreset(ci < 0 ? (d > 0 ? 0 : -1) : ci + d);
+}
+async function stepSokuten(d, quiet = false) {
+  const list = S.masters.sokuten;
+  if (!list.length) { if (!quiet) toast('測点の候補がありません。「設定」→「測点」で登録してください', 3200); return false; }
+  let i = list.indexOf(S.board.sokuten);
+  if (i < 0) i = d > 0 ? 0 : list.length - 1;
+  else {
+    i += d;
+    if (i < 0 || i >= list.length) { if (!quiet) bigLabel(d > 0 ? '最後の測点です' : '最初の測点です'); return false; }
+  }
+  S.board.sokuten = list[i];
+  await saveBoard();
+  renderBoardPreview();
+  renderCamBars();
+  if (!quiet) bigLabel('測点\n' + list[i]);
+  return true;
+}
+/* 黒板の外を左右／上下にスワイプして切り替える */
+function setupStageSwipe() {
+  const st = $('#camStage');
+  let s = null;
+  st.addEventListener('pointerdown', e => {
+    if (e.target.closest('#boardBox, button, .undo-card, .still-bar')) return;
+    s = { x: e.clientX, y: e.clientY, id: e.pointerId };
+  });
+  st.addEventListener('pointerup', e => {
+    if (!s || e.pointerId !== s.id) return;
+    const dx = e.clientX - s.x, dy = e.clientY - s.y;
+    s = null;
+    const ax = Math.abs(dx), ay = Math.abs(dy);
+    if (ax > 50 && ax > ay * 1.3) stepPreset(dx < 0 ? 1 : -1);      // 左へ払う＝次
+    else if (ay > 50 && ay > ax * 1.3) stepSokuten(dy < 0 ? 1 : -1); // 上へ払う＝次
+  });
+  st.addEventListener('pointercancel', () => { s = null; });
+}
+function openPresetPicker() {
+  let sh = null;
+  const body = el('div', {});
+  body.append(el('div', { class: 'preset-tools' },
+    el('button', { class: 'btn primary', type: 'button', onclick: async () => { closeSheet(sh); await registerPreset(); } }, '＋ 今の黒板を登録'),
+    el('button', { class: 'btn', type: 'button', onclick: () => { closeSheet(sh); openPresetEditor(); } }, '✎ 並べ替え・削除')));
+  const list = el('div', { class: 'pick-list' });
+  if (!S.presets.length) {
+    list.append(el('p', { class: 'muted' }, 'よく使う黒板（工種・種別・細別・施工者・備考の組み合わせ）を登録しておくと、撮影画面で左右にスワイプするだけで切り替えられます。\n\n① 黒板入力で内容を選ぶ\n② 「＋ 今の黒板を登録」を押す'));
+  }
+  const ci = currentPresetIndex();
+  S.presets.forEach((p, i) => list.append(el('button', {
+    class: 'pick-item' + (i === ci ? ' selected' : ''), type: 'button',
+    onclick: async () => { closeSheet(sh); await applyPreset(i); },
+  }, el('div', { class: 'pi-main' }, `${i + 1}. ${p.name}`),
+  el('div', { class: 'pi-sub' }, [p.board.kousyu, p.board.syubetsu, p.board.saibetsu].filter(Boolean).join(' › ') + (p.board.note ? `　備考：${p.board.note}` : '')))));
+  body.append(list);
+  sh = openSheet({ title: '黒板セットを選ぶ', body, footer: [el('button', { class: 'btn', type: 'button', onclick: () => closeSheet(sh) }, '閉じる')] });
+}
+async function registerPreset() {
+  if (!PRESET_KEYS.some(k => S.board[k])) { toast('先に黒板入力で工種などを選んでください', 3000); openBoardEditor(); return false; }
+  const ex = S.presets.findIndex(presetMatches);
+  if (ex >= 0) { toast(`同じ内容のセット「${S.presets[ex].name}」がすでにあります`, 3000); return false; }
+  const r = await inputDlg('黒板セットの名前（そのままでOK）', autoPresetName(S.board));
+  if (r == null) return false;
+  const name = r.trim() || autoPresetName(S.board);
+  S.presets.push({ id: uid(), name, board: Object.fromEntries(PRESET_KEYS.map(k => [k, S.board[k] || ''])) });
+  S.presetIdx = S.presets.length - 1;
+  await savePresets();
+  renderCamBars();
+  rerenderView();
+  toast(`「${name}」を登録しました（全 ${S.presets.length} 件）`);
+  return true;
+}
+function openPresetEditor() {
+  let sh = null;
+  const body = el('div', {});
+  const render = () => {
+    body.innerHTML = '';
+    body.append(el('p', { class: 'muted' }, '撮影画面で左右にスワイプすると、この順番で切り替わります。名前をタップすると名前を変えられます。'));
+    if (!S.presets.length) body.append(el('p', { class: 'empty-msg' }, 'まだありません。'));
+    S.presets.forEach((p, i) => body.append(el('div', { class: 'list-row' },
+      el('button', { class: 'list-main', type: 'button', onclick: () => rename(i) },
+        el('div', {}, `${i + 1}. ${p.name}`),
+        el('div', { class: 'sub' }, [p.board.kousyu, p.board.syubetsu, p.board.saibetsu].filter(Boolean).join(' › ') || '—')),
+      el('button', { class: 'mini-btn', type: 'button', 'aria-label': '上へ', disabled: i === 0, onclick: () => move(i, -1) }, '↑'),
+      el('button', { class: 'mini-btn', type: 'button', 'aria-label': '下へ', disabled: i === S.presets.length - 1, onclick: () => move(i, 1) }, '↓'),
+      el('button', { class: 'mini-btn danger', type: 'button', 'aria-label': '削除', onclick: () => remove(i) }, '🗑'))));
+    body.append(el('div', { style: 'margin-top:12px' },
+      el('button', { class: 'btn primary', type: 'button', onclick: async () => { if (await registerPreset()) render(); } }, '＋ 今の黒板を登録')));
+  };
+  const keepCurrent = id => { S.presetIdx = S.presets.findIndex(p => p.id === id); };
+  const rename = async i => {
+    const r = await inputDlg('黒板セットの名前', S.presets[i].name);
+    if (r == null || !r.trim()) return;
+    S.presets[i].name = r.trim();
+    await savePresets(); renderCamBars(); render();
+  };
+  const move = async (i, d) => {
+    const j = i + d;
+    if (j < 0 || j >= S.presets.length) return;
+    const curId = S.presets[S.presetIdx] ? S.presets[S.presetIdx].id : null;
+    [S.presets[i], S.presets[j]] = [S.presets[j], S.presets[i]];
+    keepCurrent(curId);
+    await savePresets(); renderCamBars(); render();
+  };
+  const remove = async i => {
+    if (!await confirmDlg('黒板セットの削除', `「${S.presets[i].name}」を削除します。\n撮影済みの写真には影響しません。`, '削除する', 'danger')) return;
+    const curId = S.presets[S.presetIdx] ? S.presets[S.presetIdx].id : null;
+    S.presets.splice(i, 1);
+    keepCurrent(curId);
+    await savePresets(); renderCamBars(); render();
+  };
+  render();
+  const close = () => { closeSheet(sh); rerenderView(); };
+  sh = openSheet({ title: '黒板セット', body, wide: true, footer: [el('button', { class: 'btn primary', type: 'button', onclick: close }, '閉じる')], onClose: close });
+}
+let undoTimer = null;
+function showUndoCard(meta, thumbBlob, prevSokuten, advanced) {
+  const card = $('#undoCard');
+  const img = $('#undoThumb');
+  if (img.dataset.url) URL.revokeObjectURL(img.dataset.url);
+  const u = URL.createObjectURL(thumbBlob);
+  img.src = u;
+  img.dataset.url = u;
+  $('#undoTitle').textContent = `写真 ${meta.seq} を保存しました`;
+  $('#undoSub').textContent = advanced ? `次の測点：${S.board.sokuten}` : [meta.kousyu, meta.sokuten].filter(Boolean).join('　');
+  card.classList.remove('hidden');
+  S.undo = async () => {
+    S.undo = null;
+    card.classList.add('hidden');
+    await undoPhoto(meta, prevSokuten, advanced);
+  };
+  clearTimeout(undoTimer);
+  undoTimer = setTimeout(() => { card.classList.add('hidden'); S.undo = null; }, 6000);
+}
+async function undoPhoto(meta, prevSokuten, advanced) {
+  await txRun(['photos', 'images', 'thumbs'], 'readwrite', tx => {
+    tx.objectStore('photos').delete(meta.id);
+    tx.objectStore('images').delete(meta.id);
+    tx.objectStore('thumbs').delete(meta.id);
+  });
+  dropThumb(meta.id);
+  S.photos = S.photos.filter(x => x.id !== meta.id);
+  const proj = S.projects.find(p => p.id === meta.projectId);
+  if (proj && proj.nextSeq === meta.seq + 1) { proj.nextSeq = meta.seq; await dbPut('projects', proj); }
+  if (advanced) { S.board.sokuten = prevSokuten; await saveBoard(); renderBoardPreview(); renderCamBars(); }
+  renderTop();
+  bigLabel(`写真 ${meta.seq} を取り消しました`);
+}
+
+function showView(name) {
+  S.view = name;
+  document.querySelectorAll('.view').forEach(v => v.classList.toggle('hidden', v.id !== 'view-' + name));
+  document.querySelectorAll('#tabbar .tab').forEach(b => b.classList.toggle('active', b.dataset.view === name));
+  $('#main').classList.toggle('cam-mode', name === 'camera');
+  if (name === 'camera') { startCamera(); layoutStage(); } else stopCamera();
+  if (name === 'photos') renderPhotos();
+  if (name === 'export') renderExport();
+  if (name === 'settings') renderSettings();
+  $('#main').scrollTop = 0;
+}
+function rerenderView() {
+  if (S.view === 'photos') renderPhotos();
+  else if (S.view === 'export') renderExport();
+  else if (S.view === 'settings') renderSettings();
+}
+
+function renderTop() {
+  const p = currentProject();
+  $('#projectName').textContent = p ? p.name : '未登録（タップして登録）';
+  $('#camProject').textContent = p ? p.name : '工事 未登録';
+  if (!S.syncing) refreshSyncState(); else renderPending();
+  updateLastThumb();
+}
+/* スマホでドライブへの自動バックアップが使えるときは、書き出し（ZIP）を隠し、ドライブへの未送信だけを見せる（v008）
+   ドライブが未設定・停止中のスマホとパソコンでは、今までどおり未書き出しを見せる */
+const driveOnly = () => isPhone() && backupReady();
+const notSaved = m => (driveOnly() ? !m.backedUp : !m.exported);
+function renderPending() {
+  const phone = driveOnly();
+  const pend = S.photos.filter(notSaved);
+  const n = pend.length;
+  document.querySelector('#tabbar .tab[data-view="export"]').classList.toggle('hidden', phone);
+  $('#pendingBtn').classList.toggle('hidden', phone);
+  if (phone && S.view === 'export') showView('camera');
+  $('#pendingCount').textContent = n;
+  $('#pendingBtn').classList.toggle('has', n > 0);
+  $('#camStatus').textContent = `☁ ${S.syncState.text}` + (phone ? '' : `　未書出 ${n}`);
+  const tb = $('#tabBadge');
+  tb.textContent = n;
+  tb.classList.toggle('hidden', n === 0);
+  const wb = $('#warnBanner');
+  wb.classList.add('hidden');
+  if (!n) return;
+  const days = Math.floor((Date.now() - pend.reduce((a, x) => Math.min(a, x.takenAt), Infinity)) / 86400000);
+  if (days < WARN_DAYS) return;
+  wb.textContent = phone
+    ? `⚠ ドライブへ送っていない写真が ${n} 枚あります（いちばん古い写真は ${days} 日前）。スマホが壊れると消えます。Wi-Fiにつなぐか、ここをタップして送ってください。`
+    : `⚠ 書き出していない写真が ${n} 枚あります（いちばん古い写真は ${days} 日前）。${isPhone() ? 'スマホ' : 'この端末'}が壊れると消えます。ここをタップして書き出してください。`;
+  wb.classList.remove('hidden');
+}
+async function thumbUrl(id) {
+  if (S.thumbCache.has(id)) return S.thumbCache.get(id);
+  const b = await dbGet('thumbs', id);
+  if (!b) return null;
+  const u = URL.createObjectURL(b);
+  S.thumbCache.set(id, u);
+  return u;
+}
+function dropThumb(id) {
+  const u = S.thumbCache.get(id);
+  if (u) { URL.revokeObjectURL(u); S.thumbCache.delete(id); }
+}
+async function updateLastThumb() {
+  const p = currentProject();
+  const img = $('#lastThumb');
+  const list = p ? S.photos.filter(x => x.projectId === p.id && !x.imported) : [];
+  if (!list.length) { img.removeAttribute('src'); return; }
+  const last = list.reduce((a, b) => (a.seq > b.seq ? a : b));
+  const url = await thumbUrl(last.id);
+  if (url) img.src = url; else img.removeAttribute('src');
+}
+
+/* ---------------- シート・ダイアログ ---------------- */
+function openSheet({ title, body, footer = [], onClose, wide }) {
+  let ov;
+  const close = () => (onClose ? onClose() : closeSheet(ov));
+  const panel = el('div', { class: 'sheet-panel' + (wide ? ' wide' : '') },
+    el('div', { class: 'sheet-head' }, el('h2', {}, title), el('button', { class: 'icon-btn', type: 'button', 'aria-label': '閉じる', onclick: close }, '✕')),
+    el('div', { class: 'sheet-body' }, body),
+    footer.length ? el('div', { class: 'sheet-foot' }, footer) : null);
+  ov = el('div', { class: 'overlay' }, panel);
+  ov.addEventListener('click', e => { if (e.target === ov) close(); });
+  document.body.append(ov);
+  S.sheets.push(ov);
+  return ov;
+}
+function closeSheet(ov) {
+  if (!ov) return;
+  ov.remove();
+  S.sheets = S.sheets.filter(s => s !== ov);
+}
+function ask(title, message, buttons) {
+  return new Promise(resolve => {
+    let done = false, sh = null;
+    const fin = v => { if (done) return; done = true; closeSheet(sh); resolve(v); };
+    sh = openSheet({
+      title, body: el('p', { class: 'dialog-msg' }, message),
+      footer: buttons.map(b => el('button', { class: 'btn ' + (b.cls || ''), type: 'button', onclick: () => fin(b.value) }, b.label)),
+      onClose: () => fin(null),
+    });
+  });
+}
+const confirmDlg = (title, msg, ok = 'OK', cls = 'primary') =>
+  ask(title, msg, [{ label: 'キャンセル', value: false }, { label: ok, value: true, cls }]).then(v => !!v);
+function inputDlg(title, value = '') {
+  return new Promise(resolve => {
+    let done = false, sh = null;
+    const inp = el('input', { class: 'input', type: 'text' });
+    inp.value = value;
+    const fin = v => { if (done) return; done = true; closeSheet(sh); resolve(v); };
+    inp.addEventListener('keydown', e => { if (e.key === 'Enter') fin(inp.value); });
+    sh = openSheet({
+      title, body: inp,
+      footer: [el('button', { class: 'btn', type: 'button', onclick: () => fin(null) }, 'キャンセル'),
+        el('button', { class: 'btn primary', type: 'button', onclick: () => fin(inp.value) }, '決定')],
+      onClose: () => fin(null),
+    });
+    setTimeout(() => { inp.focus(); inp.select(); }, 60);
+  });
+}
+function pickFile(accept) {
+  return new Promise(resolve => {
+    const i = el('input', { type: 'file', accept });
+    i.style.display = 'none';
+    document.body.append(i);
+    i.addEventListener('change', () => { resolve(i.files[0] || null); i.remove(); });
+    i.addEventListener('cancel', () => { resolve(null); i.remove(); });
+    i.click();
+  });
+}
+function downloadBlob(blob, name) {
+  const u = URL.createObjectURL(blob);
+  const a = el('a', { href: u, download: name });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(u), 60000);
+}
+async function shareOrDownload(file) {
+  if (navigator.canShare && navigator.share) {
+    let ok = false;
+    try { ok = navigator.canShare({ files: [file] }); } catch (e) { ok = false; }
+    if (ok) {
+      try { await navigator.share({ files: [file], title: file.name }); return 'shared'; }
+      catch (e) { if (e.name === 'AbortError') return null; }
+    }
+  }
+  downloadBlob(file, file.name);
+  return 'downloaded';
+}
+function field(label, input) {
+  return el('label', { class: 'form-field' }, el('span', { class: 'ff-label' }, label), input);
+}
+function emptyCard(msg, btnLabel, fn) {
+  return el('div', { class: 'card' }, el('p', { class: 'empty-msg' }, msg),
+    btnLabel ? el('button', { class: 'btn primary big', type: 'button', onclick: fn }, btnLabel) : null);
+}
+
+/* ---------------- 工事 ---------------- */
+function openProjectPicker() {
+  let sh = null;
+  const body = el('div', { class: 'pick-list' });
+  if (!S.projects.length) body.append(el('p', { class: 'empty-msg' }, 'まだ工事がありません。'));
+  S.projects.forEach(p => {
+    const cnt = S.photos.filter(x => x.projectId === p.id).length;
+    body.append(el('button', {
+      class: 'pick-item' + (p.id === S.currentId ? ' selected' : ''), type: 'button',
+      onclick: async () => { closeSheet(sh); await setCurrent(p.id); toast('「' + p.name + '」に切り替えました'); },
+    }, el('div', { class: 'pi-main' }, p.name), el('div', { class: 'pi-sub' }, `写真 ${cnt} 枚${p.place ? '　' + p.place : ''}`)));
+  });
+  sh = openSheet({
+    title: '工事を選ぶ', body,
+    footer: [el('button', { class: 'btn primary', type: 'button', onclick: () => { closeSheet(sh); openProjectEditor(null); } }, '＋ 新しい工事を登録')],
+  });
+}
+async function setCurrent(id) {
+  S.currentId = id;
+  await kvSet('currentId', id);
+  S.photoFilter = '';
+  S.organize = false;
+  S.sel.clear();
+  loadProjectBoard(); // 工事を切り替えると、黒板の候補と黒板セットもその工事のものになる（v005）
+  renderBoardPreview();
+  renderCamBars();
+  renderTop();
+  layoutStage();
+  rerenderView();
+}
+function openProjectEditor(proj, first = false) {
+  const p = proj ? { ...proj } : { id: uid(), name: '', place: '', contractor: '', createdAt: Date.now(), nextSeq: 1 };
+  const iName = el('input', { class: 'input', type: 'text', placeholder: '例：町道〇〇線 舗装補修工事' });
+  const iPlace = el('input', { class: 'input', type: 'text', placeholder: '例：みやこ町〇〇地内' });
+  const iCon = el('input', { class: 'input', type: 'text', placeholder: '例：〇〇建設株式会社' });
+  iName.value = p.name || '';
+  iPlace.value = p.place || '';
+  iCon.value = p.contractor || '';
+  // 新しい工事の黒板の候補：ほかの工事から写す／空から始める（v005・BN）
+  let iFrom = null;
+  if (!proj) {
+    iFrom = el('select', { class: 'input' });
+    const cur = currentProject();
+    S.projects.forEach(x => iFrom.append(el('option', { value: 'p:' + x.id }, `「${x.name}」から写す`)));
+    if (!S.projects.length) iFrom.append(el('option', { value: 'sample' }, '見本の候補から始める'));
+    iFrom.append(el('option', { value: 'empty' }, '空から始める'));
+    iFrom.value = cur ? 'p:' + cur.id : (S.projects.length ? 'empty' : 'sample');
+  }
+  let sh = null;
+  const save = async () => {
+    const name = iName.value.trim();
+    if (!name) { toast('工事名を入力してください'); iName.focus(); return; }
+    p.name = name;
+    p.place = iPlace.value.trim();
+    p.contractor = iCon.value.trim();
+    if (iFrom) {
+      const v = iFrom.value;
+      const src = v.startsWith('p:') ? S.projects.find(x => x.id === v.slice(2)) : null;
+      if (src) { p.masters = clone(src.masters || S.masters); p.presets = clone(src.presets || []); }
+      else if (v === 'sample') { p.masters = defaultMasters(); p.presets = []; }
+      else { p.masters = emptyMasters(); p.presets = []; }
+      p.presetIdx = -1;
+    }
+    const live = S.projects.find(x => x.id === p.id);
+    if (live) { p.nextSeq = live.nextSeq; p.masters = live.masters; p.presets = live.presets; p.presetIdx = live.presetIdx; } // 編集中に撮影・候補の変更をしても上書きしないように
+    await dbPut('projects', p);
+    const i = S.projects.findIndex(x => x.id === p.id);
+    if (i >= 0) S.projects[i] = p; else S.projects.push(p);
+    markSettingsDirty();
+    closeSheet(sh);
+    if (!proj || !S.currentId) await setCurrent(p.id);
+    else { renderTop(); layoutStage(); rerenderView(); }
+    toast('工事を保存しました');
+  };
+  iName.addEventListener('keydown', e => { if (e.key === 'Enter') save(); });
+  const body = el('div', {},
+    first ? el('p', { class: 'notice' }, '最初に工事を登録してください。工事名は黒板の「工事名」になります。') : null,
+    field('工事名（必須）', iName), field('工事場所', iPlace), field('施工者（黒板に出る既定値）', iCon),
+    iFrom ? field('黒板の候補（工種・測点・黒板セットなど）', iFrom) : null);
+  sh = openSheet({
+    title: proj ? '工事の編集' : '工事の登録', body,
+    footer: [el('button', { class: 'btn', type: 'button', onclick: () => closeSheet(sh) }, 'キャンセル'),
+      el('button', { class: 'btn primary', type: 'button', onclick: save }, '保存')],
+  });
+  setTimeout(() => iName.focus(), 120);
+}
+async function deleteProject(p) {
+  const list = S.photos.filter(x => x.projectId === p.id);
+  const pend = list.filter(notSaved).length;
+  const ok = await confirmDlg('工事の削除',
+    `「${p.name}」を削除します。\nこの工事の写真 ${list.length} 枚もこの端末から消えます${pend ? `（うち ${pend} 枚はまだ${driveOnly() ? 'ドライブへ送って' : '書き出して'}いません）` : ''}。\n元に戻せません。`,
+    '削除する', 'danger');
+  if (!ok) return;
+  await txRun(['projects', 'photos', 'images', 'thumbs'], 'readwrite', tx => {
+    tx.objectStore('projects').delete(p.id);
+    for (const m of list) {
+      tx.objectStore('photos').delete(m.id);
+      tx.objectStore('images').delete(m.id);
+      tx.objectStore('thumbs').delete(m.id);
+    }
+  });
+  list.forEach(m => dropThumb(m.id));
+  S.photos = S.photos.filter(x => x.projectId !== p.id);
+  S.projects = S.projects.filter(x => x.id !== p.id);
+  markSettingsDirty();
+  if (S.currentId === p.id) {
+    S.currentId = S.projects[0] ? S.projects[0].id : null;
+    await kvSet('currentId', S.currentId);
+  }
+  renderTop();
+  layoutStage();
+  rerenderView();
+  toast('削除しました');
+}
+
+/* ---------------- カメラ ---------------- */
+function showCamMsg(t) { const m = $('#camMsg'); m.textContent = t; m.classList.remove('hidden'); }
+function hideCamMsg() { $('#camMsg').classList.add('hidden'); }
+
+async function startCamera() {
+  if (S.mode === 'still' || S.stream || S.camStarting) return;
+  if (!window.isSecureContext) {
+    showCamMsg('カメラを使うには HTTPS で開く必要があります。\n下の「標準カメラで撮る／写真を選ぶ」なら黒板を合成できます。');
+    return;
+  }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    showCamMsg('このブラウザではカメラを使えません。\n下の「標準カメラで撮る／写真を選ぶ」を使ってください。');
+    return;
+  }
+  S.camStarting = true;
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1440 } },
+    });
+    if (S.view !== 'camera' || document.hidden || S.mode === 'still') {
+      stream.getTracks().forEach(t => t.stop());
+      return;
+    }
+    S.stream = stream;
+    const v = $('#video');
+    v.srcObject = stream;
+    try { await v.play(); } catch (e) { /* 自動再生不可でも続行 */ }
+    hideCamMsg();
+    setupTorch();
+    layoutStage();
+  } catch (e) {
+    let m;
+    if (e.name === 'NotAllowedError') m = 'カメラの使用が許可されていません。\nアドレスバー左のアイコン →「権限」→ カメラを「許可」にしてください。';
+    else if (e.name === 'NotFoundError' || e.name === 'OverconstrainedError') m = 'カメラが見つかりません。\n下の「標準カメラで撮る／写真を選ぶ」を使ってください。';
+    else if (e.name === 'NotReadableError') m = 'カメラを他のアプリが使っています。\n他のカメラアプリを閉じてから、下のタブの「撮影」を押してください。';
+    else m = 'カメラを起動できません（' + e.name + '）';
+    showCamMsg(m);
+  } finally {
+    S.camStarting = false;
+  }
+}
+function stopCamera() {
+  if (S.stream) {
+    S.stream.getTracks().forEach(t => t.stop());
+    S.stream = null;
+    $('#video').srcObject = null;
+  }
+  S.torch = false;
+  $('#torchBtn').classList.remove('on');
+  $('#torchBtn').classList.add('hidden');
+}
+function setupTorch() {
+  const btn = $('#torchBtn');
+  const track = S.stream && S.stream.getVideoTracks()[0];
+  let caps = {};
+  try { caps = (track && track.getCapabilities) ? track.getCapabilities() : {}; } catch (e) { caps = {}; }
+  btn.classList.toggle('hidden', !caps.torch);
+  S.torch = false;
+  btn.classList.remove('on');
+}
+async function toggleTorch() {
+  const track = S.stream && S.stream.getVideoTracks()[0];
+  if (!track) return;
+  try {
+    await track.applyConstraints({ advanced: [{ torch: !S.torch }] });
+    S.torch = !S.torch;
+    $('#torchBtn').classList.toggle('on', S.torch);
+  } catch (e) { toast('ライトを点けられません'); }
+}
+
+/* 元の映像（または写真）と、その中から切り出す4:3の範囲 */
+function mediaSource() {
+  if (S.mode === 'still' && S.still) return { el: S.still, w: S.still.naturalWidth, h: S.still.naturalHeight };
+  const v = $('#video');
+  if (S.stream && v.videoWidth) return { el: v, w: v.videoWidth, h: v.videoHeight };
+  return null;
+}
+function cropRect(w, h) {
+  if (w / h > ASPECT) { const cw = h * ASPECT; return { x: (w - cw) / 2, y: 0, w: cw, h }; } // 16:9などは左右を切る
+  const ch = w / ASPECT;
+  return { x: 0, y: (h - ch) / 2, w, h: ch };                                             // 縦長は上下を切る
+}
+/* 画面上の4:3の枠（ステージの中央にできるだけ大きく） */
+function mediaRect() {
+  const st = $('#camStage');
+  const W = st.clientWidth, H = st.clientHeight;
+  if (!W || !H) return null;
+  const s = Math.min(W / ASPECT, H);
+  const w = s * ASPECT, h = s;
+  return { left: (W - w) / 2, top: (H - h) / 2, width: w, height: h };
+}
+/* 映像を枠に合わせて配置（切り出し範囲が枠にぴったり入るように） */
+function layoutMedia(r) {
+  const box = $('#mediaBox');
+  box.style.left = r.left + 'px';
+  box.style.top = r.top + 'px';
+  box.style.width = r.width + 'px';
+  box.style.height = r.height + 'px';
+  const src = mediaSource();
+  if (!src) return;
+  const c = cropRect(src.w, src.h);
+  const k = r.width / c.w;
+  src.el.style.width = (src.w * k) + 'px';
+  src.el.style.height = (src.h * k) + 'px';
+  src.el.style.left = (-c.x * k) + 'px';
+  src.el.style.top = (-c.y * k) + 'px';
+}
+function clampPos(r) {
+  const p = S.boardPos;
+  p.w = Math.min(Math.max(p.w, 0.15), 0.95);
+  let hf = p.w * r.width * BOARD_RATIO / r.height;
+  if (hf > 0.95) { p.w = 0.95 * r.height / (r.width * BOARD_RATIO); hf = 0.95; }
+  p.x = Math.min(Math.max(p.x, 0), 1 - p.w);
+  p.y = Math.min(Math.max(p.y, 0), 1 - hf);
+}
+function layoutStage() {
+  if (S.view !== 'camera') return;
+  const r = mediaRect();
+  if (!r) return;
+  layoutMedia(r);
+  S.boardPos = fixedBoardPos(); // 黒板は右下に固定（v005）
+  const p = currentProject();
+  $('#camProject').textContent = p ? p.name : '工事 未登録';
+  renderPending();
+  const bb = $('#boardBox');
+  const w = S.boardPos.w * r.width, h = w * BOARD_RATIO;
+  bb.style.left = (r.left + S.boardPos.x * r.width) + 'px';
+  bb.style.top = (r.top + S.boardPos.y * r.height) + 'px';
+  bb.style.width = w + 'px';
+  bb.style.height = h + 'px';
+  renderBoardPreview(w, h);
+}
+const previewDate = () => (S.mode === 'still' && S.stillDate ? S.stillDate : new Date());
+function renderBoardPreview(w, h) {
+  if (!S.board) return;
+  const bb = $('#boardBox');
+  w = w || bb.clientWidth;
+  h = h || bb.clientHeight;
+  if (!w || !h) return;
+  const c = $('#boardCanvas');
+  const dpr = Math.min(window.devicePixelRatio || 1, 3);
+  c.width = Math.round(w * dpr);
+  c.height = Math.round(h * dpr);
+  const ctx = c.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  drawBoard(ctx, 0, 0, w, h, boardRows(previewDate()));
+}
+function boardContractor() { return S.board.contractor || (currentProject() ? currentProject().contractor : '') || ''; }
+function boardRows(date) {
+  const b = S.board, p = currentProject();
+  return [
+    ['工事名', p ? p.name : ''], ['工種', b.kousyu], ['種別', b.syubetsu], ['細別', b.saibetsu],
+    ['測点', b.sokuten], ['撮影日', fmtDate(date)], ['施工者', boardContractor()], ['備考', b.note],
+  ];
+}
+/* 黒板の描画（プレビューと保存画像で同じ関数を使う＝見たまま保存） */
+function drawBoard(ctx, x, y, w, h, rows) {
+  ctx.save();
+  ctx.fillStyle = '#1f4d33';
+  ctx.fillRect(x, y, w, h);
+  const lw = Math.max(1, w * 0.006);
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = lw * 2;
+  ctx.strokeRect(x + lw, y + lw, w - lw * 2, h - lw * 2);
+  const pd = w * 0.03;
+  const ix = x + pd, iy = y + pd, iw = w - pd * 2, ih = h - pd * 2;
+  const rh = ih / rows.length;
+  const colW = iw * 0.22;
+  ctx.lineWidth = lw;
+  ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+  ctx.strokeRect(ix, iy, iw, ih);
+  ctx.beginPath();
+  for (let i = 1; i < rows.length; i++) { const yy = iy + rh * i; ctx.moveTo(ix, yy); ctx.lineTo(ix + iw, yy); }
+  ctx.moveTo(ix + colW, iy);
+  ctx.lineTo(ix + colW, iy + ih);
+  ctx.stroke();
+  ctx.fillStyle = '#ffffff';
+  ctx.textBaseline = 'middle';
+  rows.forEach(([label, val], i) => {
+    const cy = iy + rh * i + rh / 2;
+    fitText(ctx, label, ix + colW / 2, cy, colW - pd * 0.6, rh, 'center');
+    fitText(ctx, val || '', ix + colW + pd * 0.6, cy, iw - colW - pd * 1.2, rh, 'left');
+  });
+  ctx.restore();
+}
+function fitText(ctx, text, x, y, maxW, rh, align) {
+  if (!text) return;
+  const font = s => `bold ${s}px "Noto Sans JP","Hiragino Sans","Yu Gothic","Meiryo",sans-serif`;
+  let size = rh * 0.58;
+  const min = rh * 0.34;
+  ctx.textAlign = align;
+  ctx.font = font(size);
+  let wd = ctx.measureText(text).width;
+  if (wd > maxW) {
+    size = Math.max(min, size * maxW / wd);
+    ctx.font = font(size);
+    wd = ctx.measureText(text).width;
+  }
+  let t = text;
+  if (wd > maxW) {
+    while (t.length > 1 && ctx.measureText(t + '…').width > maxW) t = t.slice(0, -1);
+    t += '…';
+  }
+  ctx.fillText(t, x, y);
+}
+
+/* 黒板の移動・拡大縮小（指・マウス両対応） */
+// v005：黒板は右下に固定。動かしたり大きさを変えたりはできず、タップで黒板入力を開く
+function setupBoardDrag() {
+  const bb = $('#boardBox');
+  let st = null;
+  bb.addEventListener('pointerdown', e => {
+    e.preventDefault();
+    bb.setPointerCapture(e.pointerId);
+    st = { x: e.clientX, y: e.clientY };
+  });
+  bb.addEventListener('pointerup', e => {
+    if (!st) return;
+    const moved = Math.abs(e.clientX - st.x) + Math.abs(e.clientY - st.y) > 12;
+    st = null;
+    if (!moved) openBoardEditor();
+  });
+  bb.addEventListener('pointercancel', () => { st = null; });
+}
+
+/* ---------------- 撮影・保存 ---------------- */
+function canvasToBlob(c, type, q) {
+  return new Promise((res, rej) => c.toBlob(b => (b ? res(b) : rej(new Error('画像を作れませんでした'))), type, q));
+}
+async function makeThumb(src) {
+  const s = Math.min(1, THUMB_LONG / Math.max(src.width, src.height));
+  const c = document.createElement('canvas');
+  c.width = Math.round(src.width * s);
+  c.height = Math.round(src.height * s);
+  c.getContext('2d').drawImage(src, 0, 0, c.width, c.height);
+  return canvasToBlob(c, 'image/jpeg', 0.72);
+}
+function flash() {
+  const f = $('#flash');
+  f.classList.add('on');
+  setTimeout(() => f.classList.remove('on'), 60);
+}
+async function capture() {
+  if (S.busy) return;
+  const proj = currentProject();
+  if (!proj) { toast('先に工事を登録してください'); openProjectEditor(null, true); return; }
+  const ms = mediaSource();
+  if (!ms) { toast('カメラの準備ができていません。「標準カメラで撮る」も使えます'); return; }
+  const src = ms.el;
+  const crop = cropRect(ms.w, ms.h); // 画面の枠と同じ4:3の範囲だけを保存する
+  const sw = crop.w, sh = crop.h;
+  S.busy = true;
+  $('#shutterBtn').classList.add('busy');
+  flash();
+  const prevSeq = proj.nextSeq || 1;
+  try {
+    const takenAt = S.mode === 'still' && S.stillDate ? S.stillDate : new Date();
+    const scale = Math.min(1, OUT_LONG / Math.max(sw, sh));
+    const W = Math.round(sw * scale), H = Math.round(sh * scale);
+    const c = document.createElement('canvas');
+    c.width = W;
+    c.height = H;
+    const ctx = c.getContext('2d');
+    ctx.drawImage(src, crop.x, crop.y, crop.w, crop.h, 0, 0, W, H);
+    const p = S.boardPos;
+    const bw = p.w * W;
+    drawBoard(ctx, p.x * W, p.y * H, bw, bw * BOARD_RATIO, boardRows(takenAt));
+    const blob = await canvasToBlob(c, 'image/jpeg', JPEG_Q);
+    const thumb = await makeThumb(c);
+    const seq = prevSeq;
+    proj.nextSeq = seq + 1;
+    const b = S.board;
+    const meta = {
+      id: uid(), projectId: proj.id, seq, takenAt: takenAt.getTime(),
+      kousyu: b.kousyu, syubetsu: b.syubetsu, saibetsu: b.saibetsu, sokuten: b.sokuten,
+      contractor: boardContractor(), note: b.note,
+      width: W, height: H, size: blob.size, exported: false, exportedAt: 0, source: S.mode === 'still' ? 'file' : 'camera',
+      backedUp: false, backedUpAt: 0,
+      board: { x: p.x, y: p.y, w: p.w }, // 黒板の位置と大きさ（後から同じ位置に描き直すため）
+    };
+    await txRun(['photos', 'images', 'thumbs', 'projects'], 'readwrite', tx => {
+      tx.objectStore('photos').put(meta);
+      tx.objectStore('images').put(blob, meta.id);
+      tx.objectStore('thumbs').put(thumb, meta.id);
+      tx.objectStore('projects').put(proj);
+    });
+    S.photos.push(meta);
+    if (navigator.vibrate) { try { navigator.vibrate(40); } catch (e) { /* 無視 */ } }
+    renderTop();
+    const prevSokuten = S.board.sokuten;
+    const advanced = S.autoNext ? await stepSokuten(1, true) : false;
+    showUndoCard(meta, thumb, prevSokuten, advanced);
+    requestPersist();
+    scheduleSync(SYNC_DELAY_AFTER_SHOT);
+    if (S.mode === 'still') exitStill();
+  } catch (e) {
+    proj.nextSeq = prevSeq;
+    await ask('保存できませんでした', (e && e.message ? e.message : String(e)) + `\n\n空き容量が足りない場合は、${driveOnly() ? 'ドライブへ送信済み' : '書き出し済み'}の写真を削除してください。`, [{ label: 'OK', value: true, cls: 'primary' }]);
+  } finally {
+    S.busy = false;
+    $('#shutterBtn').classList.remove('busy');
+  }
+}
+async function requestPersist() {
+  try {
+    if (navigator.storage && navigator.storage.persist && !(await navigator.storage.persisted())) await navigator.storage.persist();
+  } catch (e) { /* 対応していない端末は無視 */ }
+}
+
+/* 標準カメラ／保存済み写真に黒板を合成 */
+function onFileChosen(e) {
+  const f = e.target.files && e.target.files[0];
+  e.target.value = '';
+  if (!f) return;
+  if (S.stillUrl) URL.revokeObjectURL(S.stillUrl);
+  const url = URL.createObjectURL(f);
+  const img = $('#stillImg');
+  img.onload = () => {
+    S.mode = 'still';
+    S.still = img;
+    S.stillUrl = url;
+    S.stillDate = new Date(f.lastModified || Date.now());
+    stopCamera();
+    hideCamMsg();
+    img.classList.remove('hidden');
+    $('#video').classList.add('hidden');
+    $('#stillBar').classList.remove('hidden');
+    if (S.view !== 'camera') showView('camera');
+    layoutStage();
+    toast('黒板の位置を合わせて、シャッターで保存');
+  };
+  img.onerror = () => { URL.revokeObjectURL(url); toast('この画像は読み込めません'); };
+  img.src = url;
+}
+function exitStill() {
+  if (S.stillUrl) URL.revokeObjectURL(S.stillUrl);
+  S.stillUrl = null;
+  S.still = null;
+  S.stillDate = null;
+  S.mode = 'live';
+  const img = $('#stillImg');
+  img.onload = null;
+  img.removeAttribute('src');
+  img.classList.add('hidden');
+  $('#video').classList.remove('hidden');
+  $('#stillBar').classList.add('hidden');
+  if (S.view === 'camera') startCamera();
+  layoutStage();
+}
+
+/* ---------------- 黒板入力 ---------------- */
+// 入力中の黒板：ふだんは撮影用の黒板、写真の黒板を修正している間はその写真の内容（v004）
+// スマホでは、ドライブへ送った写真の黒板を直せない（直すのはパソコンだけ。どちらが正しいか分からなくなるのを防ぐ）（v008）
+const isPhone = () => (navigator.userAgentData ? navigator.userAgentData.mobile : /Android|iPhone|iPad|Mobi/i.test(navigator.userAgent));
+const boardLocked = m => isPhone() && !m.imported && !!(m.backedUp || m.drivePath);
+const LOCK_MSG = 'ドライブへ送った写真の黒板は、パソコンで直してください。\nパソコンの「☁ ドライブから取り込む」で取り込むと直せます。';
+const curB = () => S.editBoard || S.board;
+function optionsFor(k) {
+  const b = curB();
+  if (k === 'kousyu') return S.masters.kousyu.map(n => n.name);
+  if (k === 'syubetsu') { const n = findNode(S.masters.kousyu, [b.kousyu]); return n ? n.children.map(x => x.name) : []; }
+  if (k === 'saibetsu') { const n = findNode(S.masters.kousyu, [b.kousyu, b.syubetsu]); return n ? n.children.map(x => x.name) : []; }
+  return S.masters[k] || [];
+}
+function openBoardEditor() {
+  const fields = ['kousyu', 'syubetsu', 'saibetsu', 'sokuten', 'contractor', 'note'];
+  const body = el('div', { class: 'field-list' });
+  let sh = null;
+  const render = () => {
+    body.innerHTML = '';
+    const p = currentProject();
+    body.append(el('div', { class: 'preset-tools' },
+      el('button', { class: 'btn', type: 'button', onclick: () => { closeSheet(sh); openPresetPicker(); } }, '📋 黒板セットから選ぶ'),
+      el('button', { class: 'btn', type: 'button', onclick: async () => { if (await registerPreset()) render(); } }, '⭐ 今の内容をセットに登録')));
+    body.append(el('button', { class: 'field-row', type: 'button', onclick: () => { closeSheet(sh); openProjectPicker(); } },
+      el('span', { class: 'f-label' }, '工事名'),
+      el('span', { class: 'f-value' + (p ? '' : ' empty') }, p ? p.name : '未登録'),
+      el('span', { class: 'f-arrow' }, '›')));
+    for (const k of fields) {
+      const val = k === 'contractor' ? boardContractor() : S.board[k];
+      body.append(el('button', { class: 'field-row', type: 'button', onclick: () => pickField(k).then(render) },
+        el('span', { class: 'f-label' }, FIELD_LABELS[k]),
+        el('span', { class: 'f-value' + (val ? '' : ' empty') }, val || 'タップして選ぶ'),
+        el('span', { class: 'f-arrow' }, '›')));
+    }
+    body.append(el('div', { class: 'field-row static' }, el('span', { class: 'f-label' }, '撮影日'),
+      el('span', { class: 'f-value' }, fmtDate(previewDate()) + '（自動）')));
+  };
+  render();
+  sh = openSheet({
+    title: '黒板の入力', body,
+    footer: [el('button', { class: 'btn', type: 'button', onclick: async () => {
+      if (await confirmDlg('黒板を空にする', '工種〜備考の入力を消します（工事名は残ります）。', '空にする', 'danger')) {
+        S.board = emptyBoard(); await saveBoard(); renderBoardPreview(); renderCamBars(); render();
+      }
+    } }, '入力を消す'),
+    el('button', { class: 'btn primary', type: 'button', onclick: () => closeSheet(sh) }, '決定して撮影へ')],
+  });
+}
+async function pickField(k) {
+  const B = curB();
+  const v = await openPicker({ title: FIELD_LABELS[k] + 'を選ぶ', options: optionsFor(k), value: B[k], kind: k });
+  if (v === null) return;
+  B[k] = v;
+  let next = null;
+  if (k === 'kousyu') {
+    const node = findNode(S.masters.kousyu, [v]);
+    if (!node || !node.children.some(n => n.name === B.syubetsu)) { B.syubetsu = ''; B.saibetsu = ''; }
+    if (node && node.children.length && v) next = 'syubetsu';
+  } else if (k === 'syubetsu') {
+    const node = findNode(S.masters.kousyu, [B.kousyu, v]);
+    if (!node || !node.children.some(n => n.name === B.saibetsu)) B.saibetsu = '';
+    if (node && node.children.length && v) next = 'saibetsu';
+  }
+  if (!S.editBoard) { // 写真の修正中は、撮影用の黒板を変えない
+    await saveBoard();
+    renderBoardPreview();
+    renderCamBars();
+  }
+  if (next) await pickField(next); // 工種→種別→細別を続けて選べる
+}
+function openPicker({ title, options, value, kind }) {
+  return new Promise(resolve => {
+    let done = false, sh = null;
+    const fin = v => { if (done) return; done = true; closeSheet(sh); resolve(v); };
+    const list = el('div', { class: 'pick-list' });
+    const search = options.length > 8 ? el('input', { type: 'search', class: 'input', placeholder: '🔍 絞り込み（文字を入れる）' }) : null;
+    const renderList = () => {
+      const q = search ? search.value.trim() : '';
+      list.innerHTML = '';
+      const f = options.filter(o => !q || o.includes(q));
+      if (!f.length) {
+        list.append(el('p', { class: 'muted' }, options.length ? '該当する候補がありません。' :
+          '候補がありません。下の欄に直接入力するか、「設定」→「黒板の選択肢」で候補を登録してください。'));
+      }
+      f.forEach(o => list.append(el('button', { class: 'pick-item' + (o === value ? ' selected' : ''), type: 'button', onclick: () => fin(o) }, o)));
+    };
+    if (search) search.addEventListener('input', renderList);
+    const free = el('input', { type: 'text', class: 'input', placeholder: '直接入力' });
+    free.value = options.includes(value) ? '' : (value || '');
+    free.addEventListener('keydown', e => { if (e.key === 'Enter') fin(free.value.trim()); });
+    const addChk = el('input', { type: 'checkbox' });
+    const B = curB();
+    const canSave = kind && (kind !== 'syubetsu' || findNode(S.masters.kousyu, [B.kousyu])) && (kind !== 'saibetsu' || findNode(S.masters.kousyu, [B.kousyu, B.syubetsu]));
+    const decideFree = async () => {
+      const v = free.value.trim();
+      if (v && addChk.checked && canSave) await addOption(kind, v);
+      fin(v);
+    };
+    renderList();
+    sh = openSheet({
+      title,
+      body: el('div', {}, search, list,
+        el('div', { class: 'section-label' }, '候補にないときは直接入力'),
+        el('div', { class: 'free-row' }, free, el('button', { class: 'btn primary', type: 'button', onclick: decideFree }, '決定')),
+        canSave ? el('label', { style: 'display:flex;gap:8px;align-items:center;margin-top:8px;font-size:15px' }, addChk, '入力した内容を候補に追加する') : null),
+      footer: [el('button', { class: 'btn', type: 'button', onclick: () => fin('') }, '空欄にする'),
+        el('button', { class: 'btn', type: 'button', onclick: () => fin(null) }, 'キャンセル')],
+      onClose: () => fin(null),
+    });
+  });
+}
+async function addOption(kind, v) {
+  let arr;
+  if (kind === 'kousyu') arr = S.masters.kousyu;
+  else if (kind === 'syubetsu') arr = findNode(S.masters.kousyu, [curB().kousyu]).children;
+  else if (kind === 'saibetsu') arr = findNode(S.masters.kousyu, [curB().kousyu, curB().syubetsu]).children;
+  else {
+    if (!S.masters[kind].includes(v)) S.masters[kind].push(v);
+    await saveMasters();
+    return;
+  }
+  if (!arr.some(n => n.name === v)) arr.push({ name: v, children: [] });
+  await saveMasters();
+}
+
+/* ---------------- 写真一覧 ---------------- */
+const groupKey = m => JSON.stringify([m.kousyu || '未分類', m.syubetsu || '', m.saibetsu || '']);
+/* 工種・種別・細別ごとの組に分ける（v007）。組の順番は黒板の候補の順、組の中は決めた並び順 → 撮影順 */
+function photoGroups(list) {
+  const multi = new Set(list.map(m => m.device || '')).size > 1; // 複数の端末の写真は、番号が重なるので撮影日時の順
+  const base = [...list].sort((a, b) => (multi ? a.takenAt - b.takenAt || a.seq - b.seq : a.seq - b.seq || a.takenAt - b.takenAt));
+  const map = new Map();
+  for (const m of base) {
+    const key = groupKey(m);
+    if (!map.has(key)) map.set(key, { key, names: JSON.parse(key), items: [] });
+    map.get(key).items.push(m);
+  }
+  const rank = names => {
+    let arr = S.masters.kousyu;
+    return names.map(n => {
+      if (!n) return -1;
+      const i = (arr || []).findIndex(x => x.name === n);
+      arr = i >= 0 ? arr[i].children : [];
+      return i >= 0 ? i : 1e6;
+    });
+  };
+  const ord = m => (typeof m.order === 'number' ? m.order : 1e9);
+  const groups = [...map.values()];
+  groups.forEach(g => { g.rank = rank(g.names); g.label = g.names.filter(Boolean).join(' ／ '); g.items.sort((a, b) => ord(a) - ord(b)); });
+  return groups.sort((a, b) => a.rank[0] - b.rank[0] || a.rank[1] - b.rank[1] || a.rank[2] - b.rank[2]);
+}
+function renderPhotos() {
+  const v = $('#view-photos');
+  const scroll = $('#main').scrollTop;
+  v.innerHTML = '';
+  const proj = currentProject();
+  if (!proj) { S.organize = false; v.append(emptyCard('工事が登録されていません。', '工事を登録', () => openProjectEditor(null)), importCard()); return; }
+  const all = S.photos.filter(x => x.projectId === proj.id);
+  const groupsAll = photoGroups(all);
+  const kinds = [...new Set(groupsAll.map(g => g.names[0]))];
+  if (S.photoFilter && !kinds.includes(S.photoFilter)) S.photoFilter = '';
+  const sel = el('select', { class: 'input select', 'aria-label': '工種で絞り込み' });
+  sel.append(el('option', { value: '' }, `すべての工種（${all.length}枚）`));
+  kinds.forEach(k => sel.append(el('option', { value: k }, `${k}（${all.filter(x => (x.kousyu || '未分類') === k).length}枚）`)));
+  sel.value = S.photoFilter;
+  sel.addEventListener('change', () => { S.photoFilter = sel.value; S.sel.clear(); renderPhotos(); });
+  v.append(el('div', { class: 'ph-toolbar' }, el('h2', { class: 'view-title' }, '写真'), sel,
+    all.length && !S.organize ? el('button', { class: 'btn', type: 'button', onclick: () => setOrganize(true) }, '☑ 整理する') : null));
+  if (!all.length) { S.organize = false; v.append(emptyCard('まだ写真がありません。', '📷 撮影する', () => showView('camera')), importCard()); return; }
+  const ids = new Set(all.map(m => m.id));
+  [...S.sel].forEach(id => { if (!ids.has(id)) S.sel.delete(id); });
+  const groups = S.photoFilter ? groupsAll.filter(g => g.names[0] === S.photoFilter) : groupsAll;
+  if (S.organize) v.append(organizeBar(groups));
+  const io = ('IntersectionObserver' in window) ? new IntersectionObserver(ents => {
+    ents.forEach(en => {
+      if (!en.isIntersecting) return;
+      const img = en.target;
+      io.unobserve(img);
+      thumbUrl(img.dataset.id).then(u => { if (u) img.src = u; });
+    });
+  }, { rootMargin: '300px' }) : null;
+  for (const g of groups) {
+    const grid = el('div', { class: 'grid' });
+    g.items.forEach(m => {
+      const img = el('img', { class: 'ph-img', alt: '', 'data-id': m.id, draggable: 'false' });
+      if (io) io.observe(img); else thumbUrl(m.id).then(u => { if (u) img.src = u; });
+      const item = el('button', { class: 'ph-item' + (m.skip ? ' skip' : ''), type: 'button', 'data-pid': m.id,
+        onclick: () => (S.organize ? toggleSelect(m.id) : openViewer(m)) },
+        img,
+        notSaved(m) ? el('span', { class: 'badge-new' }, driveOnly() ? '未送信' : '未書出') : null,
+        m.skip ? el('span', { class: 'badge-skip' }, '写真帳に使わない') : null,
+        S.organize ? el('span', { class: 'sel-mark' }, '✔') : null,
+        el('div', { class: 'ph-cap' }, `写真${m.seq}${m.device ? `（${m.device}）` : ''}　${m.sokuten || ''}`),
+        el('div', { class: 'ph-cap sub' }, fmtDateTime(new Date(m.takenAt))));
+      if (S.organize) setupPhotoDrag(item, m, g);
+      grid.append(item);
+    });
+    const used = g.items.filter(m => !m.skip).length;
+    v.append(el('div', { class: 'group' },
+      el('h3', {}, el('span', {}, `${g.label}（${g.items.length}枚${used < g.items.length ? `・写真帳 ${used}枚` : ''}）`),
+        S.organize ? el('button', { class: 'btn small', type: 'button', onclick: () => {
+          const on = !g.items.every(m => S.sel.has(m.id));
+          g.items.forEach(m => (on ? S.sel.add(m.id) : S.sel.delete(m.id)));
+          refreshSelection();
+        } }, 'この組を選ぶ') : null), grid));
+  }
+  if (S.organize) refreshSelection();
+  $('#main').scrollTop = scroll;
+}
+
+/* ---------------- 写真の整理（v007） ----------------
+   m.skip＝写真帳に使わない／m.order＝組の中の並び順（決めた組だけに付く） */
+function setOrganize(on) {
+  S.organize = on;
+  S.sel.clear();
+  renderPhotos();
+}
+function organizeBar(groups) {
+  const act = (label, fn, cls = '') => el('button', { class: 'btn small need-sel ' + cls, type: 'button', onclick: fn }, label);
+  return el('div', { class: 'org-bar' },
+    el('div', { class: 'org-row' },
+      el('b', { id: 'selCount' }, '0枚を選択中'),
+      el('button', { class: 'btn small', type: 'button', onclick: () => { groups.forEach(g => g.items.forEach(m => S.sel.add(m.id))); refreshSelection(); } }, '全部選ぶ'),
+      el('button', { class: 'btn small primary', type: 'button', onclick: () => setOrganize(false) }, '終わる'),
+      act('選択をやめる', () => { S.sel.clear(); refreshSelection(); })),
+    el('div', { class: 'org-row' },
+      act('写真帳に使う', () => setSkip(false)), act('写真帳に使わない', () => setSkip(true)),
+      act('◀ 前へ', () => moveSelected(-1)), act('後へ ▶', () => moveSelected(1)),
+      act('✎ 工種などをまとめて変更', openBulkEditor)),
+    el('div', { class: 'muted' }, '写真をタップして選びます。パソコンでは、写真をドラッグしても並べ替えられます（同じ組の中）。'));
+}
+function toggleSelect(id) {
+  if (S.sel.has(id)) S.sel.delete(id); else S.sel.add(id);
+  refreshSelection();
+}
+function refreshSelection() {
+  document.querySelectorAll('#view-photos .ph-item').forEach(b => {
+    const on = S.sel.has(b.dataset.pid);
+    b.classList.toggle('selected', on);
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+  const c = $('#selCount');
+  if (c) c.textContent = `${S.sel.size}枚を選択中`;
+  document.querySelectorAll('#view-photos .need-sel').forEach(b => { b.disabled = !S.sel.size; });
+}
+const selectedPhotos = () => S.photos.filter(m => S.sel.has(m.id));
+async function putPhotos(list) {
+  await txRun('photos', 'readwrite', tx => { const st = tx.objectStore('photos'); list.forEach(m => st.put(m)); });
+}
+async function setSkip(skip) {
+  const list = selectedPhotos();
+  list.forEach(m => { if (skip) m.skip = true; else delete m.skip; });
+  await putPhotos(list);
+  renderPhotos();
+  toast(`${list.length}枚を写真帳に${skip ? '使わない' : '使う'}ようにしました`);
+}
+async function saveOrder(items) {
+  items.forEach((m, i) => { m.order = i + 1; });
+  await putPhotos(items);
+}
+async function moveSelected(dir) {
+  const groups = photoGroups(S.photos.filter(x => x.projectId === S.currentId));
+  for (const g of groups) {
+    const a = g.items, on = m => S.sel.has(m.id);
+    if (!a.some(on)) continue;
+    if (dir < 0) { for (let i = 1; i < a.length; i++) if (on(a[i]) && !on(a[i - 1])) [a[i - 1], a[i]] = [a[i], a[i - 1]]; }
+    else { for (let i = a.length - 2; i >= 0; i--) if (on(a[i]) && !on(a[i + 1])) [a[i + 1], a[i]] = [a[i], a[i + 1]]; }
+    await saveOrder(a);
+  }
+  renderPhotos();
+}
+function setupPhotoDrag(item, m, g) {
+  item.draggable = true;
+  item.addEventListener('dragstart', e => { S.drag = { id: m.id, key: g.key }; e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', m.id); });
+  item.addEventListener('dragend', () => { S.drag = null; });
+  const after = e => { const r = item.getBoundingClientRect(); return e.clientX > r.left + r.width / 2; };
+  const clear = () => item.classList.remove('drop-before', 'drop-after');
+  item.addEventListener('dragover', e => {
+    if (!S.drag || S.drag.key !== g.key) return; // 別の組へは動かせない（黒板の内容が変わるため）
+    e.preventDefault();
+    clear();
+    item.classList.add(after(e) ? 'drop-after' : 'drop-before');
+  });
+  item.addEventListener('dragleave', clear);
+  item.addEventListener('drop', async e => {
+    if (!S.drag || S.drag.key !== g.key) return;
+    e.preventDefault();
+    clear();
+    const id = S.drag.id;
+    const moving = g.items.filter(x => (S.sel.has(id) ? S.sel.has(x.id) : x.id === id)); // 選んだ写真をつかんだら、まとめて動かす
+    if (moving.includes(m)) return;
+    const rest = g.items.filter(x => !moving.includes(x));
+    rest.splice(rest.indexOf(m) + (after(e) ? 1 : 0), 0, ...moving);
+    await saveOrder(rest);
+    renderPhotos();
+  });
+}
+/* 選んだ写真の工種・種別・細別をまとめて変え、黒板も描き直す */
+function openBulkEditor() {
+  const list = selectedPhotos();
+  const locked = list.filter(boardLocked).length;
+  if (locked) { ask('スマホでは修正できません', `選んだ写真のうち ${locked} 枚は送信済みです。\n${LOCK_MSG}`, [{ label: 'OK', value: true, cls: 'primary' }]); return; }
+  const can = list.filter(m => m.board);
+  const none = list.length - can.length;
+  if (!can.length) { ask('変更できません', '選んだ写真は v003 以前に撮影したため、黒板を描き直せません。', [{ label: 'OK', value: true, cls: 'primary' }]); return; }
+  const keys = ['kousyu', 'syubetsu', 'saibetsu'];
+  const mixed = new Set(can.map(groupKey)).size > 1;
+  S.editBoard = Object.fromEntries(keys.map(k => [k, mixed ? '' : can[0][k] || '']));
+  const body = el('div', { class: 'field-list' });
+  let sh = null;
+  const close = () => { S.editBoard = null; closeSheet(sh); };
+  const render = () => {
+    body.innerHTML = '';
+    body.append(el('p', { class: 'muted' }, `選んだ ${can.length} 枚を、下の工種・種別・細別にそろえ、写真の黒板も描き直します（元の黒板は残りません）。測点・施工者・備考・撮影日は変わりません。` +
+      (none ? `\n⚠ ほかの ${none} 枚は v003 以前の写真で、黒板を描き直せないため変えません。` : '') +
+      (mixed ? '\n今は写真ごとに工種などが違います。' : '')));
+    keys.forEach(k => {
+      const val = S.editBoard[k];
+      body.append(el('button', { class: 'field-row', type: 'button', onclick: () => pickField(k).then(() => { if (S.editBoard) render(); }) },
+        el('span', { class: 'f-label' }, FIELD_LABELS[k]), el('span', { class: 'f-value' + (val ? '' : ' empty') }, val || '空欄（タップして選ぶ）'), el('span', { class: 'f-arrow' }, '›')));
+    });
+  };
+  render();
+  sh = openSheet({
+    title: '工種などをまとめて変更', body, onClose: close,
+    footer: [el('button', { class: 'btn', type: 'button', onclick: close }, 'キャンセル'),
+      el('button', { class: 'btn primary', type: 'button', onclick: async () => {
+        const nb = { ...S.editBoard };
+        if (!nb.kousyu) { toast('工種を選んでください'); return; }
+        if (S.busy) return;
+        close();
+        await bulkChange(can, nb);
+      } }, `${can.length}枚を変更する`)],
+  });
+}
+async function bulkChange(list, nb) {
+  const target = list.filter(m => ['kousyu', 'syubetsu', 'saibetsu'].some(k => (m[k] || '') !== nb[k]));
+  if (!target.length) { toast('変わるところがありません'); return; }
+  S.busy = true;
+  const pg = openProgress('黒板を描き直しています');
+  const failed = [];
+  try {
+    for (let i = 0; i < target.length; i++) {
+      const m = target[i];
+      pg.set(`${i + 1} / ${target.length} 枚`, i + 1, target.length);
+      try { await redrawPhotoBoard(m, { ...m, ...nb }, true); } catch (e) { failed.push(`写真${m.seq}：${e.message || e}`); }
+    }
+  } finally {
+    S.busy = false;
+    pg.close();
+    S.sel.clear();
+    renderTop();
+    rerenderView();
+    scheduleSync(3000);
+  }
+  if (failed.length) await ask('一部の写真を変更できませんでした', failed.slice(0, 10).join('\n'), [{ label: 'OK', value: true, cls: 'primary' }]);
+  else toast(`${target.length}枚を変更しました`);
+}
+async function openViewer(m) {
+  const blob = await dbGet('images', m.id);
+  if (!blob) { toast('画像が見つかりません'); return; }
+  const url = URL.createObjectURL(blob);
+  const rows = [
+    ['写真番号', String(m.seq)], ['端末', m.device || 'この端末'], ['工種', m.kousyu], ['種別', m.syubetsu], ['細別', m.saibetsu], ['測点', m.sokuten],
+    ['撮影日時', fmtDateTime(new Date(m.takenAt))], ['施工者', m.contractor], ['備考', m.note],
+    ['写真帳', m.skip ? '使わない' : '使う'],
+    ['状態', boardLocked(m) ? 'ドライブへ送信済み（黒板の修正はパソコンで）' : m.imported ? (m.editedAt ? '取り込んだ写真（この端末で黒板を修正）' : '取り込んだ写真') : driveOnly() ? 'まだドライブへ送っていません' : m.exported ? '書き出し済み' : 'まだ書き出していません'], ['画像', `${m.width}×${m.height}　${fmtSize(m.size)}`],
+  ];
+  let sh = null;
+  const close = () => { URL.revokeObjectURL(url); closeSheet(sh); };
+  sh = openSheet({
+    title: `写真 ${m.seq}`, wide: true,
+    body: el('div', {}, el('img', { class: 'viewer-img', src: url, alt: '' }),
+      el('table', { class: 'meta-table' }, rows.map(([k, val]) => el('tr', {}, el('th', {}, k), el('td', {}, val || '—'))))),
+    footer: [
+      el('button', { class: 'btn danger', type: 'button', onclick: async () => { if (await deletePhoto(m)) close(); } }, '🗑 削除'),
+      el('button', { class: 'btn', type: 'button', onclick: () => shareOrDownload(new File([blob], photoFileName(m), { type: 'image/jpeg' })) }, '↗ 共有'),
+      el('button', { class: 'btn', type: 'button', onclick: async () => { if (await openPhotoBoardEditor(m)) { close(); openViewer(m); } } }, '✎ 黒板を修正'),
+      el('button', { class: 'btn primary', type: 'button', onclick: close }, '閉じる'),
+    ],
+    onClose: close,
+  });
+}
+
+/* ---------------- 撮影後の黒板の修正（v004） ----------------
+   撮影時の黒板の位置・大きさ（m.board）に、直した黒板をそのまま上から描き直す。
+   黒板は不透明なので、古い黒板は完全に隠れる。写真番号・撮影日時は変えない。 */
+function photoRows(m, b) {
+  const p = S.projects.find(x => x.id === m.projectId);
+  return [
+    ['工事名', p ? p.name : ''], ['工種', b.kousyu], ['種別', b.syubetsu], ['細別', b.saibetsu],
+    ['測点', b.sokuten], ['撮影日', fmtDate(new Date(m.takenAt))], ['施工者', b.contractor], ['備考', b.note],
+  ];
+}
+function openPhotoBoardEditor(m) {
+  if (boardLocked(m)) {
+    ask('スマホでは修正できません', LOCK_MSG, [{ label: 'OK', value: true, cls: 'primary' }]);
+    return Promise.resolve(false);
+  }
+  if (!m.board) {
+    ask('黒板を修正できません', 'この写真は v003 以前に撮影したため、黒板の位置が記録されていません。\nv004 以降に撮影した写真だけ修正できます。', [{ label: 'OK', value: true, cls: 'primary' }]);
+    return Promise.resolve(false);
+  }
+  const keys = ['kousyu', 'syubetsu', 'saibetsu', 'sokuten', 'contractor', 'note'];
+  S.editBoard = Object.fromEntries(keys.map(k => [k, m[k] || '']));
+  return new Promise(resolve => {
+    let done = false, sh = null;
+    const body = el('div', { class: 'field-list' });
+    const fin = v => { if (done) return; done = true; S.editBoard = null; closeSheet(sh); resolve(v); };
+    const render = () => {
+      body.innerHTML = '';
+      body.append(el('p', { class: 'muted' }, `写真 ${m.seq} の黒板を直します。保存すると、写真の黒板が描き直されます（元の黒板は残りません）。`));
+      body.append(el('button', { class: 'btn', type: 'button', style: 'margin-bottom:8px', onclick: async () => {
+        const p = await pickPresetOnly();
+        if (!p) return;
+        PRESET_KEYS.forEach(k => { if (k === 'note' && !p.board.note) return; S.editBoard[k] = p.board[k] || ''; });
+        render();
+      } }, '📋 黒板セットから選ぶ'));
+      for (const k of keys) {
+        const val = S.editBoard[k];
+        body.append(el('button', { class: 'field-row', type: 'button', onclick: () => pickField(k).then(render) },
+          el('span', { class: 'f-label' }, FIELD_LABELS[k]),
+          el('span', { class: 'f-value' + (val ? '' : ' empty') }, val || 'タップして選ぶ'),
+          el('span', { class: 'f-arrow' }, '›')));
+      }
+      body.append(el('div', { class: 'field-row static' }, el('span', { class: 'f-label' }, '撮影日'),
+        el('span', { class: 'f-value' }, fmtDate(new Date(m.takenAt)) + '（変わりません）')));
+    };
+    render();
+    sh = openSheet({
+      title: `写真 ${m.seq} の黒板を修正`, body,
+      footer: [
+        el('button', { class: 'btn', type: 'button', onclick: () => fin(false) }, 'キャンセル'),
+        el('button', { class: 'btn primary', type: 'button', onclick: async () => {
+          const nb = S.editBoard;
+          if (keys.every(k => (nb[k] || '') === (m[k] || ''))) { fin(false); return; }
+          try {
+            await redrawPhotoBoard(m, nb);
+            toast(`写真 ${m.seq} の黒板を直しました`);
+            fin(true);
+          } catch (e) {
+            toast('直せませんでした：' + (e.message || e), 4000);
+          }
+        } }, '保存'),
+      ],
+      onClose: () => fin(false),
+    });
+  });
+}
+/* 黒板セットの一覧から1つ選ぶだけ（撮影用の黒板は変えない） */
+function pickPresetOnly() {
+  if (!S.presets.length) { toast('黒板セットが登録されていません'); return Promise.resolve(null); }
+  return new Promise(resolve => {
+    let done = false, sh = null;
+    const fin = v => { if (done) return; done = true; closeSheet(sh); resolve(v); };
+    const list = el('div', { class: 'pick-list' }, S.presets.map((p, i) => el('button', { class: 'pick-item', type: 'button', onclick: () => fin(p) },
+      el('div', { class: 'pi-main' }, `${i + 1}. ${p.name}`),
+      el('div', { class: 'pi-sub' }, [p.board.kousyu, p.board.syubetsu, p.board.saibetsu].filter(Boolean).join(' › ')))));
+    sh = openSheet({ title: '黒板セットから選ぶ', body: list, footer: [el('button', { class: 'btn', type: 'button', onclick: () => fin(null) }, 'キャンセル')], onClose: () => fin(null) });
+  });
+}
+async function redrawPhotoBoard(m, nb, quiet = false) {
+  if (boardLocked(m)) throw new Error('ドライブへ送った写真なので、パソコンで直してください');
+  const blob = await dbGet('images', m.id);
+  if (!blob) throw new Error('画像が見つかりません');
+  const bmp = await createImageBitmap(blob);
+  const c = document.createElement('canvas');
+  c.width = bmp.width;
+  c.height = bmp.height;
+  const ctx = c.getContext('2d');
+  ctx.drawImage(bmp, 0, 0);
+  if (bmp.close) bmp.close();
+  const W = c.width, H = c.height, p = m.board;
+  const bw = p.w * W;
+  drawBoard(ctx, p.x * W, p.y * H, bw, bw * BOARD_RATIO, photoRows(m, nb));
+  const out = await canvasToBlob(c, 'image/jpeg', JPEG_Q);
+  const thumb = await makeThumb(c);
+  // ドライブに送ってあれば、次の送信で古いファイルと置き換える
+  const oldKey = groupKey(m);
+  if (!m.imported && (m.backedUp || m.drivePath)) {
+    if (!m.driveOld) m.driveOld = { project: m.driveProject || '', path: m.drivePath || drivePath(m) };
+  }
+  for (const k of ['kousyu', 'syubetsu', 'saibetsu', 'sokuten', 'contractor', 'note']) m[k] = nb[k] || '';
+  if (groupKey(m) !== oldKey) delete m.order; // 組が変わったら、並び順は新しい組の最後
+  m.size = out.size;
+  m.rev = (m.rev || 0) + 1;
+  if (m.imported) m.editedAt = Date.now(); // 取り込んだ写真は、この端末からはドライブへ送らない
+  else m.backedUp = false;
+  m.exported = false; // 書き出し済みでも、直した写真をもう一度書き出せるように
+  await txRun(['photos', 'images', 'thumbs'], 'readwrite', tx => {
+    tx.objectStore('photos').put(m);
+    tx.objectStore('images').put(out, m.id);
+    tx.objectStore('thumbs').put(thumb, m.id);
+  });
+  dropThumb(m.id);
+  if (quiet) return; // まとめて変更するときは、最後に1回だけ画面を直す
+  renderTop();
+  rerenderView();
+  scheduleSync(3000);
+}
+async function deletePhoto(m) {
+  const ok = await confirmDlg('写真の削除',
+    `写真 ${m.seq} を削除します。${notSaved(m) ? `\n⚠ この写真はまだ${driveOnly() ? 'ドライブへ送って' : '書き出して'}いません。` : ''}\n元に戻せません。`, '削除する', 'danger');
+  if (!ok) return false;
+  await txRun(['photos', 'images', 'thumbs'], 'readwrite', tx => {
+    tx.objectStore('photos').delete(m.id);
+    tx.objectStore('images').delete(m.id);
+    tx.objectStore('thumbs').delete(m.id);
+  });
+  dropThumb(m.id);
+  S.photos = S.photos.filter(x => x.id !== m.id);
+  if (m.imported && !S.dropped.includes(m.id)) { S.dropped.push(m.id); await kvSet('dropped', S.dropped); } // 次の取り込みで勝手に戻らないように
+  renderTop();
+  rerenderView();
+  toast('削除しました');
+  return true;
+}
+
+/* ---------------- 書き出し（ZIP） ---------------- */
+function safeName(s) {
+  return String(s || '').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').trim().replace(/[. ]+$/, '').slice(0, 60);
+}
+function photoFileName(m) {
+  const parts = [pad(m.seq, 4)];
+  if (m.sokuten) parts.push(safeName(m.sokuten));
+  parts.push(stamp(new Date(m.takenAt)));
+  if (m.device) parts.push(safeName(m.device)); // 取り込んだ写真は、番号が重なるので端末名を付ける（v007）
+  return parts.join('_') + '.jpg';
+}
+function photoPath(m) {
+  const dirs = [safeName(m.kousyu) || '未分類'];
+  if (safeName(m.syubetsu)) dirs.push(safeName(m.syubetsu));
+  if (safeName(m.saibetsu)) dirs.push(safeName(m.saibetsu));
+  return dirs.join('/') + '/' + photoFileName(m);
+}
+function stat(label, num, cls) {
+  return el('div', { class: 'stat ' + (cls || '') }, el('div', { class: 'st-label' }, label), el('div', { class: 'st-num' }, num));
+}
+function renderExport() {
+  const v = $('#view-export');
+  v.innerHTML = '';
+  v.append(el('h2', { class: 'view-title' }, '書き出し・取り込み'));
+  const proj = currentProject();
+  if (!proj) { v.append(emptyCard('工事が登録されていません。', '工事を登録', () => openProjectEditor(null)), importCard()); return; }
+  const all = S.photos.filter(x => x.projectId === proj.id);
+  const pend = all.filter(x => !x.exported);
+  v.append(importCard()); // 最初にすることなので、いちばん上に置く（パソコンだけ）
+  v.append(el('div', { class: 'card' },
+    el('div', { class: 'muted' }, '工事'),
+    el('div', { class: 'big-name' }, proj.name),
+    el('div', { class: 'stat-grid' }, stat('写真', all.length, ''), stat('未書き出し', pend.length, pend.length ? 'warn' : 'ok')),
+    el('div', { class: 'muted' }, '最後の書き出し：' + (S.lastExportAt ? fmtDateTime(new Date(S.lastExportAt)) : 'まだありません'))));
+  const area = el('div', { id: 'exportArea' });
+  v.append(el('div', { class: 'card' },
+    el('div', { class: 'btn-col' },
+      el('button', { class: 'btn primary big', type: 'button', disabled: pend.length === 0, onclick: () => doExport(proj, pend) }, `📤 未書き出しの写真を書き出す（${pend.length}枚）`),
+      el('button', { class: 'btn big', type: 'button', disabled: all.length === 0, onclick: () => doExport(proj, all) }, `この工事の全写真を書き出す（${all.length}枚）`)),
+    area));
+  const others = S.projects.filter(p => p.id !== proj.id)
+    .map(p => ({ p, n: S.photos.filter(x => x.projectId === p.id && !x.exported).length })).filter(o => o.n > 0);
+  if (others.length) {
+    const c = el('div', { class: 'card' }, el('h3', {}, 'ほかの工事にも未書き出しがあります'));
+    others.forEach(o => c.append(el('div', { class: 'list-row' },
+      el('div', { class: 'list-main' }, o.p.name, el('div', { class: 'sub' }, `未書き出し ${o.n} 枚`)),
+      el('button', { class: 'btn small', type: 'button', onclick: () => setCurrent(o.p.id) }, 'この工事へ'))));
+    v.append(c);
+  }
+  v.append(el('div', { class: 'card' }, el('h3', {}, 'ZIPの中身'),
+    el('div', { class: 'tree-text' }, `${safeName(proj.name)}_日付-時刻/\n  写真一覧.csv   （Excelで開けます）\n  data.json      （写真の情報の控え）\n  工種/種別/細別/\n    0001_測点_撮影日時.jpg`),
+    el('p', { class: 'muted' }, '書き出すまで、写真はこの端末の中にしかありません。こまめに書き出して、パソコンやGoogleドライブに保存してください。')));
+}
+async function doExport(proj, list) {
+  if (S.busy) return;
+  S.busy = true;
+  const area = $('#exportArea');
+  area.innerHTML = '';
+  const txt = el('div', { class: 'muted' }, '準備中…');
+  const bar = el('div', { class: 'progress' }, el('div', { class: 'progress-in' }));
+  area.append(txt, bar);
+  try {
+    const sorted = [...list].sort((a, b) => a.seq - b.seq);
+    const now = new Date();
+    const root = (safeName(proj.name) || '工事') + '_' + stamp(now).slice(0, 13);
+    const enc = new TextEncoder();
+    const entries = [];
+    const csvRows = [['番号', '工種', '種別', '細別', '測点', '撮影日時', '施工者', '備考', 'ファイル', '端末', '写真帳']];
+    const metas = [], used = new Set();
+    for (let i = 0; i < sorted.length; i++) {
+      const m = sorted[i];
+      const blob = await dbGet('images', m.id);
+      if (!blob) continue;
+      let path = photoPath(m);
+      for (let n = 2; used.has(path); n++) path = photoPath(m).replace(/\.jpg$/, `_${n}.jpg`); // 同じ名前にしない
+      used.add(path);
+      entries.push({ name: root + '/' + path, data: new Uint8Array(await blob.arrayBuffer()), date: new Date(m.takenAt) });
+      csvRows.push([m.seq, m.kousyu, m.syubetsu, m.saibetsu, m.sokuten, fmtDateTime(new Date(m.takenAt)), m.contractor, m.note, path, m.device || S.deviceName, m.skip ? '使わない' : '使う']);
+      metas.push({ ...m, device: m.device || S.deviceName, file: path });
+      txt.textContent = `写真を集めています… ${i + 1} / ${sorted.length}`;
+      bar.firstChild.style.width = ((i + 1) / sorted.length * 100) + '%';
+    }
+    entries.push({ name: root + '/写真一覧.csv', data: enc.encode('\uFEFF' + toCsv(csvRows)), date: now });
+    entries.push({
+      name: root + '/data.json', date: now,
+      data: enc.encode(JSON.stringify({ app: 'kojiphoto', type: 'photos', version: 1, appVersion: APP_VERSION, exportedAt: now.toISOString(), device: S.deviceName, project: proj, photos: metas }, null, 2)),
+    });
+    txt.textContent = 'ZIPを作成中…';
+    await new Promise(r => setTimeout(r, 30));
+    const zip = buildZip(entries);
+    const fname = root + '.zip';
+    const ids = metas.map(m => m.id);
+    const zipFile = new File([zip], fname, { type: 'application/zip' });
+    let canShare = false;
+    try { canShare = !!(navigator.canShare && navigator.canShare({ files: [zipFile] })); } catch (e) { canShare = false; }
+    area.innerHTML = '';
+    area.append(el('div', { class: 'result' },
+      el('div', { class: 'result-title' }, '✅ ZIPを作成しました'),
+      el('div', { style: 'word-break:break-all' }, fname),
+      el('div', { class: 'muted' }, `${metas.length}枚　${fmtSize(zip.size)}`),
+      el('div', { class: 'btn-col' },
+        el('button', { class: 'btn primary big', type: 'button', onclick: async () => { downloadBlob(zip, fname); await afterSave(ids); } }, '⬇ この端末に保存（ダウンロード）'),
+        canShare ? el('button', { class: 'btn big', type: 'button', onclick: async () => { const r = await shareOrDownload(zipFile); if (r) await afterSave(ids); } }, '↗ 共有（Googleドライブなどへ送る）') : null)));
+  } catch (e) {
+    area.innerHTML = '';
+    area.append(el('p', { class: 'error' }, '書き出しに失敗しました：' + (e.message || e)));
+  } finally {
+    S.busy = false;
+  }
+}
+async function afterSave(ids) {
+  const ok = await ask('保存できましたか？',
+    'ZIPを保存（または送信）できたら「書き出し済みにする」を押してください。\n書き出し済みにすると「未書き出し」の数から外れます。写真はこの端末にも残ります。',
+    [{ label: 'まだ', value: false }, { label: '書き出し済みにする', value: true, cls: 'primary' }]);
+  if (ok) await markExported(ids);
+}
+async function markExported(ids) {
+  const now = Date.now();
+  const set = new Set(ids);
+  const changed = S.photos.filter(m => set.has(m.id));
+  changed.forEach(m => { m.exported = true; m.exportedAt = now; });
+  await txRun('photos', 'readwrite', tx => { const st = tx.objectStore('photos'); changed.forEach(m => st.put(m)); });
+  S.lastExportAt = now;
+  await kvSet('lastExportAt', now);
+  renderTop();
+  rerenderView();
+  toast(`${changed.length}枚を書き出し済みにしました`);
+}
+
+/* ZIP作成（無圧縮・UTF-8ファイル名）。JPEGはもともと圧縮済みなので無圧縮で十分 */
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1;
+    t[n] = c >>> 0;
+  }
+  return t;
+})();
+function crc32(u8) {
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < u8.length; i++) c = CRC_TABLE[(c ^ u8[i]) & 0xFF] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+const dosTime = d => ((d.getHours() << 11) | (d.getMinutes() << 5) | Math.floor(d.getSeconds() / 2)) & 0xFFFF;
+const dosDate = d => (((Math.max(d.getFullYear(), 1980) - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate()) & 0xFFFF;
+function buildZip(entries) {
+  const enc = new TextEncoder();
+  const parts = [], central = [];
+  let offset = 0;
+  for (const e of entries) {
+    const name = enc.encode(e.name);
+    const data = e.data;
+    const crc = crc32(data);
+    const t = dosTime(e.date), d = dosDate(e.date);
+    const lh = new DataView(new ArrayBuffer(30));
+    lh.setUint32(0, 0x04034b50, true);
+    lh.setUint16(4, 20, true);
+    lh.setUint16(6, 0x0800, true);   // UTF-8ファイル名
+    lh.setUint16(8, 0, true);        // 無圧縮
+    lh.setUint16(10, t, true);
+    lh.setUint16(12, d, true);
+    lh.setUint32(14, crc, true);
+    lh.setUint32(18, data.length, true);
+    lh.setUint32(22, data.length, true);
+    lh.setUint16(26, name.length, true);
+    lh.setUint16(28, 0, true);
+    parts.push(lh.buffer, name, data);
+    const ch = new DataView(new ArrayBuffer(46));
+    ch.setUint32(0, 0x02014b50, true);
+    ch.setUint16(4, 20, true);
+    ch.setUint16(6, 20, true);
+    ch.setUint16(8, 0x0800, true);
+    ch.setUint16(10, 0, true);
+    ch.setUint16(12, t, true);
+    ch.setUint16(14, d, true);
+    ch.setUint32(16, crc, true);
+    ch.setUint32(20, data.length, true);
+    ch.setUint32(24, data.length, true);
+    ch.setUint16(28, name.length, true);
+    ch.setUint16(30, 0, true);
+    ch.setUint16(32, 0, true);
+    ch.setUint16(34, 0, true);
+    ch.setUint16(36, 0, true);
+    ch.setUint32(38, 0, true);
+    ch.setUint32(42, offset, true);
+    central.push(ch.buffer, name);
+    offset += 30 + name.length + data.length;
+  }
+  const cdSize = central.reduce((s, p) => s + p.byteLength, 0);
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true);
+  end.setUint16(4, 0, true);
+  end.setUint16(6, 0, true);
+  end.setUint16(8, entries.length, true);
+  end.setUint16(10, entries.length, true);
+  end.setUint32(12, cdSize, true);
+  end.setUint32(16, offset, true);
+  end.setUint16(20, 0, true);
+  return new Blob([...parts, ...central, end.buffer], { type: 'application/zip' });
+}
+
+/* ---------------- 取り込みの共通部品 ---------------- */
+const BOARD_KEYS = ['kousyu', 'syubetsu', 'saibetsu', 'sokuten', 'contractor', 'note'];
+function openProgress(title) {
+  const txt = el('p', { class: 'dialog-msg' }, '準備中…');
+  const inner = el('div', { class: 'progress-in' });
+  const sh = openSheet({ title, body: el('div', {}, txt, el('div', { class: 'progress' }, inner)), onClose: () => toast('終わるまでお待ちください') });
+  return { set(msg, done, total) { txt.textContent = msg; inner.style.width = (total ? done / total * 100 : 0) + '%'; }, close: () => closeSheet(sh) };
+}
+/* ドライブの説明欄に入っている情報を、このアプリの写真の記録に直す（知らない項目は入れない） */
+function cleanPhotoMeta(p) {
+  if (!p || typeof p.id !== 'string' || !p.id || p.id.length > 64 || typeof p.file !== 'string' || !Number.isFinite(p.takenAt)) return null;
+  const m = { id: p.id, seq: Number.isInteger(p.seq) ? p.seq : 0, takenAt: p.takenAt, source: p.source === 'file' ? 'file' : 'camera' };
+  BOARD_KEYS.forEach(k => { m[k] = p[k] == null ? '' : String(p[k]); });
+  const b = p.board;
+  if (b && [b.x, b.y, b.w].every(n => Number.isFinite(n) && n >= 0 && n <= 1) && b.w > 0) m.board = { x: b.x, y: b.y, w: b.w };
+  if (p.device) m.device = String(p.device).slice(0, 20);
+  if (p.skip === true) m.skip = true;
+  if (Number.isFinite(p.order)) m.order = p.order;
+  return m;
+}
+/* ---------------- ドライブから写真を取り込む（v008） ----------------
+   流れは一方通行：スマホ（撮って送る）→ ドライブ（撮ったままの原本）→ パソコン（黒板を直して仕上げる）
+   ・まだ入っていない写真だけを取り込む。すでにある写真には触れないので、直した内容は消えない
+   ・ここで直しても、ドライブの原本は変えない
+   ・写真は固有番号（id）で見分ける。番号のない写真は、撮ったスマホで v008 を開くと番号が送られる */
+async function importFromDrive() {
+  if (S.busy) return;
+  if (!backupReady()) { await ask('接続設定が必要です', 'スマホと同じ「設定リンク」を、このパソコンのChromeでも一度開いてください。', [{ label: 'OK', value: true, cls: 'primary' }]); return; }
+  let target = null;
+  S.busy = true;
+  try { target = await importFromDriveMain(); }
+  catch (e) { await ask('取り込めませんでした', e.message || String(e), [{ label: 'OK', value: true, cls: 'primary' }]); }
+  finally { S.busy = false; }
+  if (target) { await setCurrent(target); showView('photos'); }
+}
+function pickDriveProject(names) {
+  const cur = currentProject();
+  const isCur = n => !!cur && safeName(cur.name) === n;
+  const list = [...names].sort((a, b) => isCur(b) - isCur(a));
+  return new Promise(resolve => {
+    let done = false, sh = null;
+    const fin = v => { if (done) return; done = true; closeSheet(sh); resolve(v); };
+    sh = openSheet({
+      title: '取り込む工事を選ぶ',
+      body: el('div', { class: 'pick-list' }, list.map(n => el('button', { class: 'pick-item' + (isCur(n) ? ' selected' : ''), type: 'button', onclick: () => fin(n) }, n))),
+      footer: [el('button', { class: 'btn', type: 'button', onclick: () => fin(null) }, 'キャンセル')], onClose: () => fin(null),
+    });
+  });
+}
+async function importFromDriveMain() {
+  let pg = openProgress('ドライブを確認しています'), names;
+  try { names = (await gasCall({ action: 'listPhotos' }, 60000)).projects || []; } finally { pg.close(); }
+  if (!names.length) { toast('ドライブにはまだ写真がありません'); return null; }
+  const folder = await pickDriveProject(names);
+  if (!folder) return null;
+
+  pg = openProgress('写真の一覧を読んでいます');
+  let files;
+  try { files = (await gasCall({ action: 'listPhotos', projectName: folder }, 330000)).photos || []; } finally { pg.close(); }
+  const have = new Set(S.photos.map(m => m.id)), seen = new Set();
+  const fresh = [], dropped = [];
+  let noId = 0, exist = 0;
+  for (const f of files) {
+    const m = f.app ? cleanPhotoMeta({ ...f.app, file: f.name }) : null;
+    if (!m) { noId++; continue; }
+    if (seen.has(m.id)) continue; // 同じ写真が2つあっても1枚だけ
+    seen.add(m.id);
+    if (have.has(m.id)) exist++;
+    else (S.dropped.includes(m.id) ? dropped : fresh).push({ m, f });
+  }
+  const buttons = [{ label: 'やめる', value: null }];
+  if (dropped.length) buttons.push({ label: `削除した${dropped.length}枚も戻す`, value: 'all' });
+  if (fresh.length) buttons.push({ label: `${fresh.length}枚を取り込む`, value: 'new', cls: 'primary' });
+  if (buttons.length === 1) buttons[0] = { label: 'OK', value: null, cls: 'primary' };
+  const v = await ask('ドライブからの取り込み',
+    `${folder}\n\n新しい写真：${fresh.length}枚\nすでに入っている写真：${exist}枚（そのまま。直した内容は消えません）` +
+    (dropped.length ? `\nこの端末で前に削除した写真：${dropped.length}枚` : '') +
+    (noId ? `\n⚠ まだ取り込めない写真：${noId}枚\n　撮ったスマホで v008 を開き、「☁ 済み」になってから、もう一度押してください。` : ''), buttons);
+  if (!v) return null;
+  const todo = v === 'all' ? [...fresh, ...dropped] : fresh;
+  const proj = await projectForDrive(folder, todo[0].f.app);
+
+  pg = openProgress('ドライブから取り込み中');
+  const failed = [];
+  let next = 0, done = 0, added = 0, streak = 0;
+  const worker = async () => {
+    while (next < todo.length && streak < 3) { // 3枚続けて失敗したら、電波が切れたとみなして止める
+      const { m, f } = todo[next++];
+      try {
+        const r = await gasCall({ action: 'getPhoto', fileId: f.fileId }, 120000);
+        const u8 = Uint8Array.from(atob(r.data), c => c.charCodeAt(0));
+        const blob = new Blob([u8], { type: 'image/jpeg' });
+        const bmp = await createImageBitmap(blob);
+        const thumb = await makeThumb(bmp);
+        const rec = {
+          ...m, projectId: proj.id, device: m.device || '不明', width: bmp.width, height: bmp.height, size: blob.size,
+          imported: true, importedAt: Date.now(), fromDrive: true, exported: true, exportedAt: 0, backedUp: true, backedUpAt: 0,
+        };
+        if (bmp.close) bmp.close();
+        await txRun(['photos', 'images', 'thumbs'], 'readwrite', tx => {
+          tx.objectStore('photos').put(rec);
+          tx.objectStore('images').put(blob, rec.id);
+          tx.objectStore('thumbs').put(thumb, rec.id);
+        });
+        S.photos.push(rec);
+        added++;
+        streak = 0;
+      } catch (e) { failed.push(`写真${m.seq}（${e.message || e}）`); streak++; }
+      done++;
+      pg.set(`${done} / ${todo.length} 枚`, done, todo.length);
+    }
+  };
+  try {
+    pg.set(`0 / ${todo.length} 枚`, 0, todo.length);
+    await Promise.all([worker(), worker(), worker()]);
+  } finally {
+    pg.close();
+    if (S.dropped.length) { const now = new Set(S.photos.map(m => m.id)); S.dropped = S.dropped.filter(id => !now.has(id)); await kvSet('dropped', S.dropped); }
+    renderTop();
+  }
+  requestPersist();
+  const left = todo.length - added;
+  await ask(left ? '一部だけ取り込みました' : '取り込みました', `${proj.name}\n\n取り込んだ写真：${added}枚` +
+    (left ? `\n⚠ 残り：${left}枚\n${failed.slice(0, 5).join('\n')}\nもう一度押すと、残りだけを取り込みます。` : ''), [{ label: 'OK', value: true, cls: 'primary' }]);
+  return proj.id;
+}
+/* 取り込み先：同じ名前の工事。なければ作り、黒板の候補は撮ったスマホの控えから写す */
+async function projectForDrive(folder, app) {
+  const found = S.projects.find(p => safeName(p.name) === folder);
+  if (found) return found;
+  const name = app.project && safeName(app.project) === folder ? String(app.project) : folder;
+  let src = null;
+  try {
+    const r = await gasCall({ action: 'getSettings', device: String(app.device || '端末') }, 30000);
+    src = ((r.data && r.data.projects) || []).find(p => p.name === name) || null;
+  } catch (e) { /* 候補がなくても、写真は取り込める */ }
+  const p = {
+    id: uid(), name, place: String((src && src.place) || ''), contractor: String((src && src.contractor) || ''), createdAt: Date.now(), nextSeq: 1,
+    masters: src && src.masters ? normalizeMasters(src.masters) : emptyMasters(), presets: normalizePresets(src && src.presets), presetIdx: -1,
+  };
+  await dbPut('projects', p);
+  S.projects.push(p);
+  markSettingsDirty();
+  return p;
+}
+function importCard() {
+  if (isPhone()) return el('div'); // 取り込みはパソコンだけ
+  return el('div', { class: 'card' }, el('h3', {}, '📥 写真の取り込み（パソコンで仕上げるとき）'),
+    el('p', { class: 'muted' }, 'スマホからドライブへ送った写真のうち、まだ入っていないものだけを取り込みます。黒板を直した写真が元に戻ることはありません。'),
+    el('button', { class: 'btn primary big', type: 'button', onclick: importFromDrive }, '☁ ドライブから取り込む'));
+}
+
+/* ---------------- CSV ---------------- */
+function csvCell(v) {
+  const s = v == null ? '' : String(v);
+  return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+}
+const toCsv = rows => rows.map(r => r.map(csvCell).join(',')).join('\r\n') + '\r\n';
+const csvBlob = rows => new Blob(['\uFEFF' + toCsv(rows)], { type: 'text/csv' });
+function parseCsv(text) {
+  const rows = [];
+  let row = [], cell = '', q = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) {
+      if (c === '"') { if (text[i + 1] === '"') { cell += '"'; i++; } else q = false; }
+      else cell += c;
+    } else if (c === '"') q = true;
+    else if (c === ',') { row.push(cell); cell = ''; }
+    else if (c === '\n') { row.push(cell); rows.push(row); row = []; cell = ''; }
+    else if (c !== '\r') cell += c;
+  }
+  if (cell !== '' || row.length) { row.push(cell); rows.push(row); }
+  return rows;
+}
+async function readTextAuto(file) {
+  const buf = await file.arrayBuffer();
+  let t;
+  try { t = new TextDecoder('utf-8', { fatal: true }).decode(buf); }
+  catch (e) { t = new TextDecoder('shift_jis').decode(buf); } // Excelの「CSV（コンマ区切り）」はShift_JIS
+  return t.replace(/^\uFEFF/, '');
+}
+async function importCsv(kind) {
+  const file = await pickFile('.csv,text/csv,text/plain');
+  if (!file) return false;
+  let rows;
+  try { rows = parseCsv(await readTextAuto(file)).map(r => r.map(c => c.trim())).filter(r => r.some(c => c)); }
+  catch (e) { toast('CSVを読めません'); return false; }
+  if (rows.length && HEADER_WORDS.includes(rows[0][0])) rows.shift();
+  if (!rows.length) { toast('取り込むデータがありません'); return false; }
+  const preview = rows.slice(0, 5).map(r => (kind === 'kousyu' ? r.slice(0, 3).filter(Boolean).join(' › ') : r[0])).join('\n');
+  const mode = await ask('CSVの取り込み', `${rows.length} 行を読み込みました。\n\n${preview}${rows.length > 5 ? '\n…' : ''}\n\nどう取り込みますか？`,
+    [{ label: 'キャンセル', value: null }, { label: '今の候補に追加', value: 'add', cls: 'primary' }, { label: '置き換え', value: 'replace', cls: 'danger' }]);
+  if (!mode) return false;
+  if (kind === 'kousyu') {
+    const tree = mode === 'replace' ? [] : S.masters.kousyu;
+    for (const r of rows) {
+      const [a, b, c] = r;
+      if (!a) continue;
+      let n1 = tree.find(x => x.name === a);
+      if (!n1) { n1 = { name: a, children: [] }; tree.push(n1); }
+      if (!b) continue;
+      let n2 = n1.children.find(x => x.name === b);
+      if (!n2) { n2 = { name: b, children: [] }; n1.children.push(n2); }
+      if (!c) continue;
+      if (!n2.children.some(x => x.name === c)) n2.children.push({ name: c, children: [] });
+    }
+    S.masters.kousyu = tree;
+  } else {
+    const list = mode === 'replace' ? [] : S.masters[kind].slice();
+    for (const r of rows) { const v = r[0]; if (v && !list.includes(v)) list.push(v); }
+    S.masters[kind] = list;
+  }
+  await saveMasters();
+  toast('取り込みました');
+  return true;
+}
+function exportCsv(kind) {
+  let rows;
+  if (kind === 'kousyu') {
+    rows = [['工種', '種別', '細別']];
+    for (const a of S.masters.kousyu) {
+      if (!a.children.length) rows.push([a.name, '', '']);
+      for (const b of a.children) {
+        if (!b.children.length) rows.push([a.name, b.name, '']);
+        for (const c of b.children) rows.push([a.name, b.name, c.name]);
+      }
+    }
+  } else {
+    rows = [[FIELD_LABELS[kind]], ...S.masters[kind].map(v => [v])];
+  }
+  downloadBlob(csvBlob(rows), `選択肢_${FIELD_LABELS[kind]}.csv`);
+}
+function showCsvHelp(kind) {
+  const msg = kind === 'kousyu'
+    ? '1行目：見出し（工種,種別,細別）\n2行目から：1行に1つの組み合わせ\n\n例）\n工種,種別,細別\n舗装工,アスファルト舗装工,表層工\n舗装工,アスファルト舗装工,上層路盤工\n排水構造物工,側溝工,\n\n種別・細別は空欄でもかまいません。\nExcelで作って「CSV」で保存したファイルをそのまま取り込めます（文字コードは自動判別）。'
+    : `1行目：見出し（${FIELD_LABELS[kind]}）\n2行目から：1行に1つ（A列だけ使います）\n\n例）\n${FIELD_LABELS[kind]}\n${kind === 'sokuten' ? 'No.0\nNo.0+10\nNo.1' : kind === 'contractor' ? '〇〇建設株式会社' : '着工前\n施工中\n完成'}\n\nExcelで作って「CSV」で保存したファイルをそのまま取り込めます。`;
+  ask('CSVの形式', msg, [{ label: 'ひな形をダウンロード', value: 'tpl' }, { label: '閉じる', value: null, cls: 'primary' }])
+    .then(v => { if (v === 'tpl') exportCsv(kind); });
+}
+
+/* ---------------- 候補の編集 ---------------- */
+function openListEditor(kind) {
+  const isTree = kind === 'kousyu';
+  let path = [];
+  const body = el('div', {});
+  const getArr = () => {
+    if (!isTree) return S.masters[kind];
+    let arr = S.masters.kousyu;
+    for (let i = 0; i < path.length; i++) {
+      const node = arr.find(x => x.name === path[i]);
+      if (!node) { path = path.slice(0, i); break; }
+      arr = node.children;
+    }
+    return arr;
+  };
+  const nameOf = it => (isTree ? it.name : it);
+  const render = focusAdd => {
+    body.innerHTML = '';
+    const arr = getArr();
+    const level = path.length;
+    const levelName = isTree ? LEVEL_NAMES[level] : FIELD_LABELS[kind];
+    if (isTree) {
+      const crumb = el('div', { class: 'crumb' },
+        el('button', { class: 'btn small' + (level === 0 ? ' primary' : ''), type: 'button', onclick: () => { path = []; render(); } }, '工種一覧'));
+      path.forEach((n, i) => crumb.append(el('span', { class: 'crumb-sep' }, '›'),
+        el('button', { class: 'btn small' + (i === level - 1 ? ' primary' : ''), type: 'button', onclick: () => { path = path.slice(0, i + 1); render(); } }, n)));
+      body.append(crumb);
+    }
+    if (!isTree || level === 0) {
+      body.append(el('div', { class: 'toolbar' },
+        el('button', { class: 'btn small', type: 'button', onclick: async () => { if (await importCsv(kind)) render(); } }, '📥 CSV取り込み'),
+        el('button', { class: 'btn small', type: 'button', onclick: () => exportCsv(kind) }, '📤 CSV書き出し'),
+        el('button', { class: 'btn small', type: 'button', onclick: () => showCsvHelp(kind) }, '？ CSVの形式'),
+        arr.length ? el('button', { class: 'btn small', type: 'button', onclick: async () => {
+          if (!await confirmDlg('全部消す', `${isTree ? '工種・種別・細別' : levelName}の候補をすべて消します。\n撮影済みの写真には影響しません。`, '全部消す', 'danger')) return;
+          if (isTree) S.masters.kousyu = []; else S.masters[kind] = [];
+          await saveMasters(); render();
+        } }, '🗑 全部消す') : null));
+    }
+    body.append(el('p', { class: 'muted' }, isTree
+      ? (level < 2 ? `「${levelName}」の一覧です。名前をタップすると、その下の「${LEVEL_NAMES[level + 1]}」を編集できます。` : `「${levelName}」の一覧です。`)
+      : `「${levelName}」の候補の一覧です。`));
+    if (!arr.length) body.append(el('p', { class: 'empty-msg' }, 'まだありません。下の欄から追加してください。'));
+    arr.forEach((item, i) => {
+      const name = nameOf(item);
+      const sub = isTree && level < 2 ? `${LEVEL_NAMES[level + 1]} ${item.children.length} 件 ›` : '';
+      body.append(el('div', { class: 'list-row' },
+        el('button', { class: 'list-main', type: 'button', onclick: () => { if (isTree && level < 2) { path = [...path, name]; render(); } else rename(i); } },
+          el('div', {}, name), sub ? el('div', { class: 'sub' }, sub) : null),
+        el('button', { class: 'mini-btn', type: 'button', 'aria-label': '名前を変える', onclick: () => rename(i) }, '✎'),
+        el('button', { class: 'mini-btn', type: 'button', 'aria-label': '上へ', disabled: i === 0, onclick: () => move(i, -1) }, '↑'),
+        el('button', { class: 'mini-btn', type: 'button', 'aria-label': '下へ', disabled: i === arr.length - 1, onclick: () => move(i, 1) }, '↓'),
+        el('button', { class: 'mini-btn danger', type: 'button', 'aria-label': '削除', onclick: () => remove(i) }, '🗑')));
+    });
+    const inp = el('input', { class: 'input', type: 'text', placeholder: `追加する「${levelName}」` });
+    const add = async () => {
+      const val = inp.value.trim();
+      if (!val) { inp.focus(); return; }
+      const a = getArr();
+      if (a.some(x => nameOf(x) === val)) { toast('同じ名前がすでにあります'); return; }
+      a.push(isTree ? { name: val, children: [] } : val);
+      await saveMasters();
+      render(true);
+    };
+    inp.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); add(); } });
+    body.append(el('div', { class: 'add-row' }, inp, el('button', { class: 'btn primary', type: 'button', onclick: add }, '＋ 追加')));
+    if (focusAdd) setTimeout(() => inp.focus(), 30);
+  };
+  const rename = async i => {
+    const a = getArr();
+    const cur = nameOf(a[i]);
+    const r = await inputDlg('名前を変える', cur);
+    const val = r == null ? '' : r.trim();
+    if (!val || val === cur) return;
+    if (a.some((x, j) => j !== i && nameOf(x) === val)) { toast('同じ名前がすでにあります'); return; }
+    if (isTree) a[i].name = val; else a[i] = val;
+    await saveMasters();
+    render();
+  };
+  const move = async (i, d) => {
+    const a = getArr();
+    const j = i + d;
+    if (j < 0 || j >= a.length) return;
+    [a[i], a[j]] = [a[j], a[i]];
+    await saveMasters();
+    render();
+  };
+  const remove = async i => {
+    const a = getArr();
+    const name = nameOf(a[i]);
+    const cc = isTree ? countNodes(a[i].children) : 0;
+    if (!await confirmDlg('削除', `「${name}」を候補から削除します。${cc ? `\nその下の ${cc} 件も消えます。` : ''}\n撮影済みの写真には影響しません。`, '削除する', 'danger')) return;
+    a.splice(i, 1);
+    await saveMasters();
+    render();
+  };
+  render();
+  let sh = null;
+  const close = () => { closeSheet(sh); rerenderView(); };
+  sh = openSheet({
+    title: `${isTree ? '工種・種別・細別' : FIELD_LABELS[kind]}の候補`, body, wide: true,
+    footer: [el('button', { class: 'btn primary', type: 'button', onclick: close }, '閉じる')],
+    onClose: close,
+  });
+}
+
+/* ---------------- 設定ファイル（パソコン⇔スマホ） ---------------- */
+function settingsData() {
+  return {
+    app: 'kojiphoto', type: 'settings', version: 1, appVersion: APP_VERSION, exportedAt: new Date().toISOString(),
+    masters: S.masters,   // 今選んでいる工事の候補（古い版でも読めるように残す）
+    presets: S.presets,
+    projects: S.projects.map(p => ({ id: p.id, name: p.name, place: p.place, contractor: p.contractor, createdAt: p.createdAt,
+      masters: p.masters || null, presets: p.presets || [] })), // 工事ごとの候補（v005）
+  };
+}
+function exportSettings() {
+  const data = settingsData();
+  downloadBlob(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }), `工事写真_設定_${stamp(new Date()).slice(0, 8)}.json`);
+  toast('設定ファイルを保存しました');
+}
+function mergeTree(dst, src) {
+  for (const n of src) {
+    let d = dst.find(x => x.name === n.name);
+    if (!d) { d = { name: n.name, children: [] }; dst.push(d); }
+    mergeTree(d.children, n.children);
+  }
+}
+async function importSettings() {
+  const f = await pickFile('.json,application/json');
+  if (!f) return;
+  let data;
+  try { data = JSON.parse(await readTextAuto(f)); } catch (e) { toast('ファイルを読めません'); return; }
+  await applySettingsData(data, '設定ファイルの取り込み');
+}
+async function applySettingsData(data, title) {
+  if (!data || data.app !== 'kojiphoto' || data.type !== 'settings') { toast('このアプリの設定ファイルではありません'); return; }
+  const topM = normalizeMasters(data.masters);
+  const topPs = normalizePresets(data.presets);
+  const projs = Array.isArray(data.projects) ? data.projects.filter(p => p && p.name) : [];
+  if (!projs.length) {
+    // 工事を含まないファイル：今の工事の候補に足す
+    const cur = currentProject();
+    if (!cur) { toast('先に工事を登録してください'); return; }
+    if (!await confirmDlg(title, `工種 ${topM.kousyu.length} 件、測点 ${topM.sokuten.length} 件、黒板セット ${topPs.length} 件を、「${cur.name}」の候補に足します。`, '足す')) return;
+    mergeTree(S.masters.kousyu, topM.kousyu);
+    for (const k of ['sokuten', 'contractor', 'note']) for (const v of topM[k]) if (!S.masters[k].includes(v)) S.masters[k].push(v);
+    for (const p of topPs) if (!S.presets.some(x => x.name === p.name)) S.presets.push(p);
+    await savePresets();
+    await saveMasters();
+    rerenderView();
+    toast('候補を足しました');
+    return;
+  }
+  // 工事を取り込む（v005・BP）：工事ごとに黒板の候補と黒板セットを入れる。ほかの工事には触れない
+  const same = projs.filter(p => S.projects.some(x => x.id === p.id || x.name === p.name));
+  const ok = await confirmDlg(title,
+    `次の工事を取り込みます。\n${projs.map(p => '・' + p.name).join('\n')}\n\n` +
+    (same.length ? `この端末に同じ工事がある場合は、その工事の黒板の候補・黒板セットを取り込む内容に置き換えます（写真はそのまま）。\n` : '') +
+    'ほかの工事には触れません。', '取り込む');
+  if (!ok) return;
+  let firstId = null;
+  for (const p of projs) {
+    const m = normalizeMasters(p.masters || data.masters); // 古い形式のファイルは、全体の候補をその工事のものとして使う
+    const ps = normalizePresets(p.masters ? p.presets : data.presets);
+    let ex = S.projects.find(x => x.id === p.id) || S.projects.find(x => x.name === p.name);
+    if (ex) {
+      ex.name = String(p.name); ex.place = p.place || ''; ex.contractor = p.contractor || '';
+      ex.masters = m; ex.presets = ps; ex.presetIdx = -1;
+    } else {
+      ex = { id: p.id || uid(), name: String(p.name), place: p.place || '', contractor: p.contractor || '', createdAt: p.createdAt || Date.now(), nextSeq: 1,
+        masters: m, presets: ps, presetIdx: -1 };
+      S.projects.push(ex);
+    }
+    await dbPut('projects', ex);
+    if (!firstId) firstId = ex.id;
+  }
+  markSettingsDirty();
+  // 今の工事を取り込んだときは候補を読み直す。工事が選ばれていなければ、取り込んだ工事を選ぶ
+  if (!currentProject() || projs.length === 1) await setCurrent(firstId);
+  else { loadProjectBoard(); renderBoardPreview(); renderCamBars(); renderTop(); layoutStage(); rerenderView(); }
+  toast(`工事を取り込みました（${projs.length} 件）`);
+}
+
+/* ---------------- Googleドライブ自動バックアップ（v003・GAS経由） ----------------
+   ・設定（工事・選択肢・黒板セット）：変更があれば、電波があるときに送る
+   ・写真：Wi-Fiのときだけ送る（モバイル回線では「今すぐ送る」で確認してから）
+   ・送れなかった分は端末に残り、次の機会に自動で送り直す */
+function markSettingsDirty() {
+  S.settingsDirty = true;
+  kvSet('settingsDirty', true);
+  scheduleSync(3000);
+}
+const backupReady = () => !!(S.backup.enabled && S.backup.url && S.backup.key);
+function connType() { const c = navigator.connection; return c && c.type ? c.type : 'unknown'; }
+const wifiOK = () => !['cellular', 'bluetooth', 'wimax'].includes(connType()); // 種類が分からない（PCなど）ときは送る
+function setSyncState(text, cls, detail) {
+  S.syncState = { text, cls: cls || '', detail: detail || '' };
+  $('#backupText').textContent = text;
+  $('#backupBtn').className = 'backup-btn ' + (cls || '');
+  renderPending();
+  if (S.view === 'settings' && $('#backupDetail')) $('#backupDetail').textContent = syncDetailText();
+}
+function syncDetailText() {
+  const wait = S.photos.filter(p => !p.backedUp).length;
+  return `状態：${S.syncState.text}${S.syncState.detail ? '（' + S.syncState.detail + '）' : ''}\n` +
+    `ドライブ未送信の写真：${wait} 枚${S.settingsDirty ? '／設定の変更あり' : ''}\n` +
+    `回線：${navigator.onLine ? (wifiOK() ? 'Wi-Fiなど' : 'モバイル回線') : '圏外'}\n` +
+    `最後に確認：${S.lastSyncAt ? fmtDateTime(new Date(S.lastSyncAt)) : 'まだありません'}`;
+}
+function refreshSyncState() {
+  if (S.syncing) return;
+  if (!backupReady()) { setSyncState('未設定', '', S.backup.url ? '停止中' : 'バックアップ先が未設定'); return; }
+  const wait = S.photos.filter(p => !p.backedUp).length;
+  if (!navigator.onLine) { setSyncState(wait ? `圏外・${wait}枚待ち` : '圏外', 'wait', '電波がつながると送ります'); return; }
+  if (wait && !wifiOK()) { setSyncState(`Wi-Fi待ち ${wait}枚`, 'wait', '写真はWi-Fiのときに送ります'); return; }
+  if (wait || S.settingsDirty) { setSyncState(`${wait}枚待ち`, 'wait', ''); return; }
+  setSyncState('済み', 'ok', '');
+}
+function scheduleSync(ms) {
+  clearTimeout(S.syncTimer);
+  S.syncTimer = setTimeout(() => syncNow(false), ms);
+}
+function startSyncLoop() {
+  window.addEventListener('online', () => scheduleSync(1500));
+  window.addEventListener('offline', refreshSyncState);
+  if (navigator.connection && navigator.connection.addEventListener) navigator.connection.addEventListener('change', () => scheduleSync(2000));
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) scheduleSync(1500); });
+  setInterval(() => { if (!document.hidden) syncNow(false); }, SYNC_INTERVAL);
+  refreshSyncState();
+  scheduleSync(3000);
+}
+async function gasCall(payload, timeoutMs = 60000) {
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    // 本文を文字列で送ると text/plain になり、GASが受け付ける（事前確認の通信が発生しない）
+    const res = await fetch(S.backup.url, { method: 'POST', body: JSON.stringify({ ...payload, key: S.backup.key }), redirect: 'follow', signal: ctl.signal });
+    const text = await res.text();
+    let j;
+    try { j = JSON.parse(text); } catch (e) { throw new Error('応答を読めません（URLを確認してください）'); }
+    if (!j.ok && j.error === 'action') throw Object.assign(new Error('ドライブ側のプログラム（GAS）が古いため使えません。v008の内容に更新してください'), { code: 'action' });
+    if (!j.ok) throw new Error(j.error === 'key' ? '合言葉（キー）が違います' : '保存先でエラー：' + j.error);
+    return j;
+  } catch (e) {
+    if (e.name === 'AbortError') throw new Error('時間切れ（電波が弱い可能性があります）');
+    if (e instanceof TypeError) throw new Error('つながりません（電波・URLを確認してください）');
+    throw e;
+  } finally {
+    clearTimeout(t);
+  }
+}
+function blobToBase64(blob) {
+  return new Promise((res, rej) => {
+    const r = new FileReader();
+    r.onload = () => res(String(r.result).split(',')[1] || '');
+    r.onerror = () => rej(r.error);
+    r.readAsDataURL(blob);
+  });
+}
+const drivePath = m => photoPath(m).replace(/\.jpg$/, `_${safeName(S.deviceName) || '端末'}.jpg`); // 複数人の写真が同じ名前にならないように
+/* 写真と一緒に送る情報：パソコンで取り込み、黒板を直すのに使う（v008） */
+function appMeta(m) {
+  const p = S.projects.find(x => x.id === m.projectId);
+  const o = { id: m.id, seq: m.seq, takenAt: m.takenAt, source: m.source, board: m.board || null, device: S.deviceName, project: p ? p.name : '工事' };
+  BOARD_KEYS.forEach(k => { o[k] = m[k] || ''; });
+  return o;
+}
+/* v007以前に送った写真に、固有番号と黒板の位置を後から付ける（写真は送り直さない） */
+async function sendMissingMeta() {
+  if (S.gasOld) return;
+  const list = S.photos.filter(m => !m.imported && m.backedUp && !m.metaSent);
+  for (let i = 0; i < list.length; i += 20) {
+    const part = list.slice(i, i + 20);
+    setSyncState(`情報を送信中 ${i + part.length}/${list.length}`, 'wait');
+    let res;
+    try {
+      res = await gasCall({ action: 'photoMeta', items: part.map(m => ({
+        projectName: m.driveProject || (S.projects.find(p => p.id === m.projectId) || {}).name || '工事', path: m.drivePath || drivePath(m), app: appMeta(m) })) }, 180000);
+    } catch (e) {
+      if (e.code === 'action') { S.gasOld = true; return; } // GASがまだ古い。写真の送信はそのまま続ける
+      throw e;
+    }
+    part.forEach((m, k) => { m.metaSent = res.results && res.results[k] ? 'ok' : 'none'; }); // none＝ドライブで見つからない（手で移した・消したなど）
+    await putPhotos(part.filter(m => S.photos.includes(m)));
+  }
+}
+async function syncNow(mode) {
+  if (S.syncing) return;
+  const manual = !!mode;
+  if (!backupReady()) { refreshSyncState(); if (manual) toast('バックアップ先が設定されていません'); return; }
+  if (!navigator.onLine) { refreshSyncState(); if (manual) toast('電波がありません。つながったら自動で送ります'); return; }
+  S.syncing = true;
+  let sent = 0;
+  try {
+    // v005への移行前の内容を、控えとして一度だけ送る
+    const pre = await kvGet('preMigration');
+    if (pre && !pre.sent) {
+      setSyncState('控えを送信中', 'wait');
+      await gasCall({ action: 'settings', device: `${S.deviceName}（v005移行前）`, data: pre.data });
+      pre.sent = true;
+      await kvSet('preMigration', pre);
+    }
+    if (S.settingsDirty) {
+      setSyncState('設定を送信中', 'wait');
+      S.settingsDirty = false;
+      await kvSet('settingsDirty', false);
+      try {
+        await gasCall({ action: 'settings', device: S.deviceName, data: settingsData() });
+      } catch (e) {
+        S.settingsDirty = true;
+        await kvSet('settingsDirty', true);
+        throw e;
+      }
+    }
+    await sendMissingMeta();
+    if (wifiOK() || mode === 'cellular') {
+      const queue = S.photos.filter(p => !p.backedUp).sort((a, b) => a.takenAt - b.takenAt);
+      for (const m of queue) {
+        if (!navigator.onLine) break;
+        if (!S.photos.includes(m)) continue; // 取り消し・削除された写真
+        const blob = await dbGet('images', m.id);
+        if (!blob) continue;
+        const proj = S.projects.find(p => p.id === m.projectId);
+        setSyncState(`送信中 ${sent + 1}/${queue.length}`, 'wait');
+        const projectName = proj ? proj.name : '工事';
+        const path = drivePath(m);
+        const rev = m.rev || 0;
+        const req = {
+          action: 'photo', projectName, path, data: await blobToBase64(blob),
+          meta: { seq: m.seq, kousyu: m.kousyu, syubetsu: m.syubetsu, saibetsu: m.saibetsu, sokuten: m.sokuten,
+            takenAtText: fmtDateTime(new Date(m.takenAt)), contractor: m.contractor, note: m.note },
+          app: appMeta(m),
+        };
+        // 黒板を直した写真：ドライブの古いファイルを消して置き換える（v004）
+        if (m.driveOld) { req.replace = true; req.oldProject = m.driveOld.project || projectName; req.oldPath = m.driveOld.path; }
+        // 届いたのに返事だけ途切れたときも、次は「差し替え」で送る（二重にならない・直した内容が抜けない）（v008）
+        m.driveOld = { project: projectName, path };
+        await dbPut('photos', m);
+        const res = await gasCall(req, 120000);
+        m.metaSent = res.app ? 'ok' : '';
+        m.driveProject = projectName;
+        m.drivePath = path;
+        if ((m.rev || 0) !== rev) { // 送っている間に黒板を直した写真は、次の送信で置き換える（v007）
+          m.driveOld = { project: projectName, path };
+          if (S.photos.includes(m)) await dbPut('photos', m);
+          scheduleSync(3000);
+          continue;
+        }
+        m.backedUp = true;
+        m.backedUpAt = Date.now();
+        delete m.driveOld;
+        if (S.photos.includes(m)) await dbPut('photos', m);
+        sent++;
+      }
+    }
+    S.lastSyncAt = Date.now();
+    await kvSet('lastSyncAt', S.lastSyncAt);
+    S.syncing = false;
+    refreshSyncState();
+    if (manual) toast(sent ? `${sent} 枚をGoogleドライブに保存しました` : 'Googleドライブと同じ状態です');
+  } catch (e) {
+    S.syncing = false;
+    setSyncState('エラー', 'err', e.message || String(e));
+    if (manual) toast('送れませんでした：' + (e.message || e), 4000);
+    scheduleSync(60000); // 1分後にもう一度
+  }
+}
+async function sendNowManual() {
+  const wait = S.photos.filter(p => !p.backedUp).length;
+  if (wait && navigator.onLine && !wifiOK()) {
+    const v = await ask('モバイル回線です', `ドライブに送っていない写真が ${wait} 枚あります（約 ${fmtSize(wait * 300 * 1024)}）。\nモバイル回線で今すぐ送りますか？`,
+      [{ label: 'Wi-Fiまで待つ', value: 'settings' }, { label: '今すぐ送る', value: 'cellular', cls: 'primary' }]);
+    if (!v) return;
+    if (v === 'settings') { S.settingsDirty = true; return syncNow('manual'); }
+    return syncNow('cellular');
+  }
+  return syncNow('manual');
+}
+async function askDeviceName() {
+  const r = await inputDlg('この端末の名前（例：田中、事務所PC）', S.deviceName);
+  if (r == null || !r.trim()) return;
+  S.deviceName = r.trim().slice(0, 20);
+  await kvSet('deviceName', S.deviceName);
+  markSettingsDirty();
+  rerenderView();
+}
+/* 設定リンク（…/v003/#backup=…）を開くと、バックアップ先が自動で設定される */
+async function handleSetupLink() {
+  const m = location.hash.match(/backup=([A-Za-z0-9_-]+)/);
+  if (!m) return false;
+  history.replaceState(null, '', location.pathname + location.search);
+  let cfg;
+  try { cfg = JSON.parse(atob(m[1].replace(/-/g, '+').replace(/_/g, '/'))); } catch (e) { toast('設定リンクを読めません'); return false; }
+  if (!cfg || !cfg.u || !cfg.k) { toast('設定リンクが正しくありません'); return false; }
+  const ok = await confirmDlg('バックアップ先の設定', 'Googleドライブへの自動バックアップを設定します。\n会社のGoogleドライブの「工事写真バックアップ」フォルダに保存されます。', '設定する');
+  if (!ok) return true;
+  S.backup = { url: cfg.u, key: cfg.k, enabled: true };
+  await kvSet('backup', S.backup);
+  try { await gasCall({ action: 'ping' }, 20000); toast('バックアップ先につながりました'); }
+  catch (e) { toast('設定しましたが、接続を確認できませんでした：' + e.message, 4000); }
+  await askDeviceName();
+  if (!S.projects.length) await restoreFromDrive(true);
+  markSettingsDirty();
+  refreshSyncState();
+  return true;
+}
+async function restoreFromDrive(fromSetup) {
+  if (!backupReady()) { toast('バックアップ先が設定されていません'); return; }
+  let list;
+  try { list = (await gasCall({ action: 'getSettings' }, 30000)).devices || []; }
+  catch (e) { toast('ドライブを確認できません：' + e.message, 4000); return; }
+  if (!list.length) { if (!fromSetup) toast('ドライブにはまだ設定がありません'); return; }
+  // 事務所で用意した「初期データ（工事名）」をいちばん上に出す。端末の控えは新しい順（v005）
+  const isInit = d => /^初期データ/.test(d.device);
+  list = list.filter(d => !/（v005移行前）$/.test(d.device));
+  list.sort((a, b) => (isInit(b) - isInit(a)) || (b.updated - a.updated));
+  const pick = await new Promise(resolve => {
+    let done = false, sh = null;
+    const fin = v => { if (done) return; done = true; closeSheet(sh); resolve(v); };
+    const item = d => el('button', { class: 'pick-item', type: 'button', onclick: () => fin(d.device) },
+      el('div', { class: 'pi-main' }, (isInit(d) ? '📋 ' : '📱 ') + d.device),
+      el('div', { class: 'pi-sub' }, (isInit(d) ? '事務所で用意した工事の黒板　' : 'この端末・ほかの端末の控え　') + fmtDateTime(new Date(d.updated))));
+    const inits = list.filter(isInit), devs = list.filter(d => !isInit(d));
+    const body = el('div', {},
+      el('p', { class: 'muted' }, '取り込む工事を選んでください。工事と、その工事の黒板の候補・黒板セットが入ります。'),
+      inits.length ? el('div', { class: 'section-label' }, '工事の黒板（ふつうはこちら）') : null,
+      inits.length ? el('div', { class: 'pick-list' }, inits.map(item)) : null,
+      devs.length ? el('div', { class: 'section-label' }, '端末の控え（機種変更・消えたときに使う）') : null,
+      devs.length ? el('div', { class: 'pick-list' }, devs.map(item)) : null);
+    sh = openSheet({ title: 'ドライブから工事を取り込む', body, footer: [el('button', { class: 'btn', type: 'button', onclick: () => fin(null) }, fromSetup ? 'あとで' : 'キャンセル')], onClose: () => fin(null) });
+  });
+  if (!pick) return;
+  try {
+    const r = await gasCall({ action: 'getSettings', device: pick }, 30000);
+    if (!r.data) { toast('設定が見つかりません'); return; }
+    await applySettingsData(r.data, `「${pick}」を取り込む`);
+  } catch (e) { toast('読み込めません：' + e.message, 4000); }
+}
+async function editBackupConnection() {
+  const u = await inputDlg('GASのウェブアプリURL（https://script.google.com/macros/s/…/exec）', S.backup.url);
+  if (u == null) return;
+  const k = await inputDlg('合言葉（キー）', S.backup.key);
+  if (k == null) return;
+  S.backup = { url: u.trim(), key: k.trim(), enabled: !!(u.trim() && k.trim()) };
+  await kvSet('backup', S.backup);
+  try { await gasCall({ action: 'ping' }, 20000); toast('つながりました'); markSettingsDirty(); }
+  catch (e) { toast('つながりません：' + e.message, 4000); }
+  refreshSyncState();
+  rerenderView();
+}
+function backupCard() {
+  const ready = backupReady();
+  return el('div', { class: 'card' }, el('h3', {}, '☁ Googleドライブへの自動バックアップ'),
+    el('div', { class: 'muted', id: 'backupDetail', style: 'white-space:pre-line;line-height:1.7' }, syncDetailText()),
+    el('p', { class: 'muted', style: 'white-space:pre-line' },'写真はWi-Fiのときだけ、設定（工事・選択肢・黒板セット）は電波があれば自動で送ります。\n保存先：会社のGoogleドライブ「工事写真バックアップ」フォルダ'),
+    el('div', { class: 'list-row' },
+      el('div', { class: 'list-main' }, 'この端末の名前：' + S.deviceName, el('div', { class: 'sub' }, 'ドライブのファイル名に付きます（誰の写真か分かるように）')),
+      el('button', { class: 'btn small', type: 'button', onclick: askDeviceName }, '変更')),
+    el('div', { class: 'btn-row', style: 'margin-top:10px' },
+      el('button', { class: 'btn primary', type: 'button', disabled: !ready, onclick: sendNowManual }, '⬆ 今すぐ送る'),
+      el('button', { class: 'btn', type: 'button', disabled: !ready, onclick: () => restoreFromDrive(false) }, '⬇ ドライブから工事を取り込む')),
+    el('div', { class: 'btn-row', style: 'margin-top:10px' },
+      el('button', { class: 'btn small', type: 'button', onclick: editBackupConnection }, '接続設定（URL・合言葉）'),
+      S.backup.url ? el('button', { class: 'btn small', type: 'button', onclick: async () => {
+        S.backup.enabled = !S.backup.enabled;
+        await kvSet('backup', S.backup);
+        refreshSyncState(); rerenderView();
+        if (S.backup.enabled) scheduleSync(1000);
+      } }, S.backup.enabled ? '自動バックアップを止める' : '自動バックアップを再開') : null));
+}
+
+/* ---------------- 設定画面 ---------------- */
+function menuBtn(label, sub, fn) {
+  return el('button', { class: 'menu-btn', type: 'button', onclick: fn },
+    el('span', { class: 'mb-main' }, label), el('span', { class: 'mb-sub' }, sub), el('span', { class: 'f-arrow' }, '›'));
+}
+function renderSettings() {
+  const v = $('#view-settings');
+  v.innerHTML = '';
+  v.append(el('h2', { class: 'view-title' }, '設定'));
+  v.append(backupCard());
+
+  const pc = el('div', { class: 'card' }, el('h3', {}, '工事'));
+  if (!S.projects.length) pc.append(el('p', { class: 'empty-msg' }, 'まだ工事がありません。'));
+  S.projects.forEach(p => {
+    const cnt = S.photos.filter(x => x.projectId === p.id).length;
+    const cur = p.id === S.currentId;
+    pc.append(el('div', { class: 'list-row' },
+      el('button', { class: 'list-main', type: 'button', onclick: () => { setCurrent(p.id); toast('「' + p.name + '」を使います'); } },
+        el('div', {}, (cur ? '✔ ' : '') + p.name), el('div', { class: 'sub' }, `写真 ${cnt} 枚${cur ? '　（使用中）' : '　タップで切り替え'}`)),
+      el('button', { class: 'mini-btn', type: 'button', 'aria-label': '編集', onclick: () => openProjectEditor(p) }, '✎'),
+      el('button', { class: 'mini-btn danger', type: 'button', 'aria-label': '削除', onclick: () => deleteProject(p) }, '🗑')));
+  });
+  pc.append(el('div', { style: 'margin-top:10px' }, el('button', { class: 'btn primary', type: 'button', onclick: () => openProjectEditor(null) }, '＋ 工事を登録')));
+  v.append(pc);
+
+  const cp = currentProject();
+  v.append(el('div', { class: 'card' }, el('h3', {}, '黒板の選択肢' + (cp ? `（${cp.name}）` : '')),
+    el('p', { class: 'muted', style: 'white-space:pre-line' }, '黒板入力で選べる候補です。工事ごとに持っています（今選んでいる工事の候補を表示しています）。\nいつでも追加・変更・削除できます。Excelで作ったCSVでまとめて取り込めます。'),
+    el('div', { class: 'btn-col' },
+      menuBtn('⭐ 黒板セット', `${S.presets.length} 件`, openPresetEditor),
+      menuBtn('工種・種別・細別', `工種 ${S.masters.kousyu.length} 件`, () => openListEditor('kousyu')),
+      menuBtn('測点', `${S.masters.sokuten.length} 件`, () => openListEditor('sokuten')),
+      menuBtn('施工者', `${S.masters.contractor.length} 件`, () => openListEditor('contractor')),
+      menuBtn('備考', `${S.masters.note.length} 件`, () => openListEditor('note')))));
+
+  // 黒板の大きさ（v006・端末ごと）
+  const sizeRow = el('div', { class: 'btn-row' });
+  Object.entries(BOARD_SIZES).forEach(([key, s]) => {
+    const on = S.boardSize === key;
+    sizeRow.append(el('button', { class: 'btn' + (on ? ' primary' : ''), type: 'button', 'aria-pressed': on ? 'true' : 'false',
+      onclick: async () => { await setBoardSize(key); renderSettings(); toast(`黒板の大きさを「${s.label}」にしました`); } },
+      `${on ? '✔ ' : ''}${s.label}（写真の幅の${Math.round(s.w * 100)}%）`));
+  });
+  v.append(el('div', { class: 'card' }, el('h3', {}, '黒板の大きさ'),
+    el('p', { class: 'muted' }, '黒板は写真の右下の隅に入ります。この端末で撮る写真の黒板の大きさです（撮影済みの写真は変わりません）。'),
+    sizeRow));
+
+  v.append(el('div', { class: 'card' }, el('h3', {}, '設定ファイル（パソコン ⇔ スマホ）'),
+    el('p', { class: 'muted' }, 'パソコンで登録した工事と選択肢を、スマホへ渡すときに使います（写真は含みません）。\n① パソコンで「書き出す」→ ② ファイルをスマホへ送る（Googleドライブ・USBなど）→ ③ スマホで「取り込む」'),
+    el('div', { class: 'btn-row' },
+      el('button', { class: 'btn', type: 'button', onclick: exportSettings }, '📤 設定ファイルを書き出す'),
+      el('button', { class: 'btn', type: 'button', onclick: importSettings }, '📥 設定ファイルを取り込む'))));
+
+  const info = el('div', { class: 'muted' }, '確認中…');
+  v.append(el('div', { class: 'card' }, el('h3', {}, '保存領域'), info,
+    el('div', { style: 'margin-top:10px' }, el('button', { class: 'btn', type: 'button', onclick: async () => {
+      let ok = false;
+      try { ok = navigator.storage && navigator.storage.persist ? await navigator.storage.persist() : false; } catch (e) { ok = false; }
+      toast(ok ? '消されにくい設定になりました' : '許可されませんでした。ホーム画面に追加すると許可されやすくなります', 3500);
+      renderSettings();
+    } }, '消されにくい設定にする'))));
+  (async () => {
+    try {
+      const est = navigator.storage && navigator.storage.estimate ? await navigator.storage.estimate() : null;
+      const per = navigator.storage && navigator.storage.persisted ? await navigator.storage.persisted() : false;
+      info.textContent = `写真：${S.photos.length} 枚（全工事）\n使用量：${est ? fmtSize(est.usage) : '不明'}${est && est.quota ? `（上限の目安 ${fmtSize(est.quota)}）` : ''}\n消されにくい設定：${per ? '✔ 有効' : '未設定'}`;
+    } catch (e) { info.textContent = '確認できません'; }
+  })();
+
+  v.append(el('div', { class: 'card' }, el('h3', {}, 'このアプリについて'),
+    el('p', { class: 'muted' }, `工事写真 ${APP_VERSION}\nデータはこの端末のブラウザの中にだけ保存されます。Chromeの「閲覧データを削除」や端末の故障で消えるため、${driveOnly() ? '上の「☁」が「済み」になっていることを、こまめに確かめてください。' : 'こまめに書き出してください。'}`)));
+}
+
+init();
