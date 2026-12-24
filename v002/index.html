@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1d4ed8">
+<meta name="mobile-web-app-capable" content="yes">
+<title>工事写真</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <nav id="tabbar" aria-label="メニュー">
+    <button class="tab active" data-view="camera" type="button"><span class="ico">📷</span><span class="tab-label">撮影</span></button>
+    <button class="tab" data-view="photos" type="button"><span class="ico">🖼️</span><span class="tab-label">写真</span></button>
+    <button class="tab" data-view="export" type="button"><span class="ico">📤</span><span class="tab-label">書き出し</span><span id="tabBadge" class="tab-badge hidden">0</span></button>
+    <button class="tab" data-view="settings" type="button"><span class="ico">⚙️</span><span class="tab-label">設定</span></button>
+  </nav>
+  <div id="content">
+    <header id="topbar">
+      <button id="projectBtn" class="project-btn" type="button">
+        <span class="pb-label">工事</span>
+        <span id="projectName" class="pb-name">未登録</span>
+        <span class="pb-caret">▼</span>
+      </button>
+      <button id="pendingBtn" class="pending-btn" type="button">未書き出し <b id="pendingCount">0</b> 枚</button>
+    </header>
+    <button id="warnBanner" class="warn-banner hidden" type="button"></button>
+    <main id="main">
+      <section id="view-camera" class="view">
+        <div id="camStage" class="cam-stage">
+          <video id="video" playsinline muted autoplay></video>
+          <img id="stillImg" class="still-img hidden" alt="">
+          <div id="camMsg" class="cam-msg hidden"></div>
+          <div id="boardBox" class="board-box">
+            <canvas id="boardCanvas"></canvas>
+            <div id="boardHandle" class="board-handle" aria-label="黒板の大きさを変える">⤡</div>
+          </div>
+          <div id="flash" class="flash"></div>
+          <button id="torchBtn" class="torch-btn hidden" type="button" aria-label="ライト">🔦</button>
+          <div id="stillBar" class="still-bar hidden"><span>選んだ写真に黒板を合成します</span><button id="stillCancel" type="button" class="btn small">やめる</button></div>
+          <div id="bigLabel" class="big-label"></div>
+          <div id="undoCard" class="undo-card hidden">
+            <img id="undoThumb" alt="">
+            <div class="undo-text"><b id="undoTitle">保存しました</b><span id="undoSub"></span></div>
+            <button id="undoBtn" type="button" class="btn small">取り消す</button>
+          </div>
+        </div>
+        <div class="cam-hint">↔ 左右にスワイプ：黒板セット　↕ 上下にスワイプ：測点</div>
+        <div class="cam-bars">
+          <div class="cam-bar">
+            <button id="presetPrev" class="bar-arrow" type="button" aria-label="前の黒板セット">‹</button>
+            <button id="presetMain" class="bar-main" type="button"><span class="bar-label">黒板セット</span><span id="presetText" class="bar-text"></span></button>
+            <button id="presetNext" class="bar-arrow" type="button" aria-label="次の黒板セット">›</button>
+          </div>
+          <div class="cam-bar">
+            <button id="sokuPrev" class="bar-arrow" type="button" aria-label="前の測点">‹</button>
+            <button id="sokuMain" class="bar-main" type="button"><span class="bar-label">測点</span><span id="sokuText" class="bar-text"></span></button>
+            <button id="sokuNext" class="bar-arrow" type="button" aria-label="次の測点">›</button>
+            <label class="auto-next"><input type="checkbox" id="autoNext"><span>撮影後<br>次の測点</span></label>
+          </div>
+        </div>
+        <div class="cam-controls">
+          <button id="editBoardBtn" class="ctl-btn" type="button"><span class="ico">📝</span><span>黒板入力</span></button>
+          <button id="shutterBtn" class="shutter" type="button" aria-label="撮影して保存"><span></span></button>
+          <button id="lastThumbBtn" class="ctl-btn" type="button"><span class="thumb-wrap"><img id="lastThumb" alt=""></span><span>写真一覧</span></button>
+        </div>
+        <div class="cam-sub">
+          <button id="fileCamBtn" class="btn ghost" type="button">📁 標準カメラで撮る／写真を選ぶ</button>
+          <input type="file" id="fileInput" accept="image/*" hidden>
+        </div>
+      </section>
+      <section id="view-photos" class="view hidden"></section>
+      <section id="view-export" class="view hidden"></section>
+      <section id="view-settings" class="view hidden"></section>
+    </main>
+  </div>
+</div>
+<div id="toast" class="toast hidden" role="status"></div>
+<script src="app.js"></script>
+</body>
+</html>
