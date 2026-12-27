@@ -138,7 +138,7 @@ async function projectForDrive(folder, app) {
     src = ((r.data && r.data.projects) || []).find(p => p.name === name) || null;
   } catch (e) { /* 候補がなくても、写真は取り込める */ }
   const p = {
-    id: uid(), driveFolder: folder, name, place: String((src && src.place) || ''), contractor: String((src && src.contractor) || ''), createdAt: Date.now(), nextSeq: 1,
+    id: uid(), driveFolder: folder, name, place: String((src && src.place) || ''), contractor: src ? contractorOf(src) : '', createdAt: Date.now(), nextSeq: 1,
     masters: src && src.masters ? normalizeMasters(src.masters) : emptyMasters(), presets: normalizePresets(src && src.presets), presetIdx: -1,
   };
   await dbPut('projects', p);

@@ -28,7 +28,6 @@ function renderSettings() {
       menuBtn('⭐ 黒板セット', `${S.presets.length} 件`, openPresetEditor),
       menuBtn('工種・種別・細別', `工種 ${S.masters.kousyu.length} 件`, () => openListEditor('kousyu')),
       menuBtn('測点', `${S.masters.sokuten.length} 件`, () => openListEditor('sokuten')),
-      menuBtn('施工者', `${S.masters.contractor.length} 件`, () => openListEditor('contractor')),
       menuBtn('備考', `${S.masters.note.length} 件`, () => openListEditor('note')))));
 
   // 黒板の大きさ（v006・端末ごと）
@@ -60,18 +59,18 @@ function renderSettings() {
   })();
 
   v.append(el('div', { class: 'card' }, el('h3', {}, 'このアプリについて'),
-    el('p', { class: 'muted' }, `工事写真 ${APP_VERSION}\n撮った写真は、ドライブに送るまでこの端末の中にしかありません（Chromeの「閲覧データを削除」や故障で消えます）。上の「☁」が「済み」になっていることを、こまめに確かめてください。`)));
+    el('p', { class: 'muted' }, `工事写真 ${APP_VERSION}\n撮った写真は、ドライブに送るまでこの端末の中にしかありません（Chromeの「閲覧データを削除」で「Cookieとサイトデータ」を消したときや、故障で消えます）。上の「☁」が「済み」になっていることを、こまめに確かめてください。`)));
 }
 function backupCard() {
   const ready = backupReady();
   return el('div', { class: 'card' }, el('h3', {}, '☁ Googleドライブへの自動バックアップ'),
     el('div', { class: 'muted', id: 'backupDetail', style: 'white-space:pre-line;line-height:1.7' }, syncDetailText()),
-    el('p', { class: 'muted', style: 'white-space:pre-line' },'写真はWi-Fiのときだけ、設定（工事・選択肢・黒板セット）は電波があれば自動で送ります。\n保存先：会社のGoogleドライブ「工事写真バックアップ」フォルダ'),
+    el('p', { class: 'muted', style: 'white-space:pre-line' },'写真も設定（工事・選択肢・黒板セット）も、電波があれば自動で送ります（モバイル回線でも送ります。写真100枚で約30MB）。送れるのは、アプリを開いている間です。\n保存先：会社のGoogleドライブ「工事写真バックアップ」フォルダ'),
     el('div', { class: 'list-row' },
       el('div', { class: 'list-main' }, 'この端末の名前：' + S.deviceName, el('div', { class: 'sub' }, 'ドライブのファイル名に付きます（誰の写真か分かるように）')),
       el('button', { class: 'btn small', type: 'button', onclick: askDeviceName }, '変更')),
     el('div', { class: 'btn-row', style: 'margin-top:10px' },
-      el('button', { class: 'btn primary', type: 'button', disabled: !ready, onclick: sendNowManual }, '⬆ 今すぐ送る'),
+      el('button', { class: 'btn primary', type: 'button', disabled: !ready, onclick: () => syncNow(true) }, '⬆ 今すぐ送る'),
       el('button', { class: 'btn', type: 'button', disabled: !ready, onclick: () => restoreFromDrive(false) }, '⬇ ドライブから工事を取り込む')),
     el('div', { class: 'btn-row', style: 'margin-top:10px' },
       el('button', { class: 'btn small', type: 'button', onclick: editBackupConnection }, '接続設定（URL・合言葉）'),
@@ -263,7 +262,7 @@ function exportCsv(kind) {
 function showCsvHelp(kind) {
   const msg = kind === 'kousyu'
     ? '1行目：見出し（工種,種別,細別）\n2行目から：1行に1つの組み合わせ\n\n例）\n工種,種別,細別\n舗装工,アスファルト舗装工,表層工\n舗装工,アスファルト舗装工,上層路盤工\n排水構造物工,側溝工,\n\n種別・細別は空欄でもかまいません。\nExcelで作って「CSV」で保存したファイルをそのまま取り込めます（文字コードは自動判別）。'
-    : `1行目：見出し（${FIELD_LABELS[kind]}）\n2行目から：1行に1つ（A列だけ使います）\n\n例）\n${FIELD_LABELS[kind]}\n${kind === 'sokuten' ? 'No.0\nNo.0+10\nNo.1' : kind === 'contractor' ? '〇〇建設株式会社' : '着工前\n施工中\n完成'}\n\nExcelで作って「CSV」で保存したファイルをそのまま取り込めます。`;
+    : `1行目：見出し（${FIELD_LABELS[kind]}）\n2行目から：1行に1つ（A列だけ使います）\n\n例）\n${FIELD_LABELS[kind]}\n${kind === 'sokuten' ? 'No.0\nNo.0+10\nNo.1' : '着工前\n施工中\n完成'}\n\nExcelで作って「CSV」で保存したファイルをそのまま取り込めます。`;
   ask('CSVの形式', msg, [{ label: 'ひな形をダウンロード', value: 'tpl' }, { label: '閉じる', value: null, cls: 'primary' }])
     .then(v => { if (v === 'tpl') exportCsv(kind); });
 }

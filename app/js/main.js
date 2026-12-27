@@ -93,7 +93,7 @@ async function init() {
   S.photos = await dbAll('photos');
   S.currentId = await kvGet('currentId');
   if (!currentProject()) S.currentId = S.projects[0] ? S.projects[0].id : null;
-  const migrated = await migrateToProjectBoards();
+  const migrated = [await migrateToProjectBoards(), await migrateContractor()].includes(true);
   loadProjectBoard();
 
   if (isPhone()) $('#tabbar .tab[data-view="export"]').classList.add('hidden'); // 仕上げと書き出しはパソコンだけ

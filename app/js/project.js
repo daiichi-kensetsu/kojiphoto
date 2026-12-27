@@ -17,12 +17,11 @@ function defaultMasters() {
       t('安全管理', '安全訓練', 'KY活動'),
     ],
     sokuten: ['No.0', 'No.1', 'No.2', 'No.3', 'No.4', 'No.5'],
-    contractor: [],
     note: ['着工前', '施工中', '完成', '出来形確認', '品質確認', '材料検収'],
   };
 }
-const emptyBoard = () => ({ kousyu: '', syubetsu: '', saibetsu: '', sokuten: '', contractor: '', note: '' });
-const emptyMasters = () => ({ kousyu: [], sokuten: [], contractor: [], note: [] });
+const emptyBoard = () => ({ kousyu: '', syubetsu: '', saibetsu: '', sokuten: '', note: '' });
+const emptyMasters = () => ({ kousyu: [], sokuten: [], note: [] });
 function normalizeTree(arr, depth = 0) {
   return (Array.isArray(arr) ? arr : [])
     .filter(n => n && n.name)
@@ -31,7 +30,7 @@ function normalizeTree(arr, depth = 0) {
 function normalizeMasters(m) {
   m = m || {};
   const list = a => (Array.isArray(a) ? a : []).map(String).filter(Boolean);
-  return { kousyu: normalizeTree(m.kousyu), sokuten: list(m.sokuten), contractor: list(m.contractor), note: list(m.note) };
+  return { kousyu: normalizeTree(m.kousyu), sokuten: list(m.sokuten), note: list(m.note) };
 }
 function normalizePresets(arr) {
   return (Array.isArray(arr) ? arr : []).filter(p => p && p.name).map(p => ({
@@ -87,6 +86,22 @@ async function migrateToProjectBoards() {
     await dbPut('projects', p);
   }
   return true;
+}
+/* 施工者は工事に1つ（v013）。v012までの黒板セットにだけ入っている施工者も拾う */
+const contractorOf = p => String(p.contractor || (p.presets || []).map(s => s.board && s.board.contractor).find(Boolean) || '');
+// v012までの、黒板と黒板セットに入った施工者を外す。工事の施工者が空のときだけ、それまで黒板に出ていた名前を写す
+async function migrateContractor() {
+  let changed = false;
+  for (const p of S.projects) {
+    const c = p.contractor || (p.id === S.currentId && S.board.contractor) || contractorOf(p);
+    if (c === (p.contractor || '') && !(p.presets || []).some(s => s.board && 'contractor' in s.board)) continue;
+    p.contractor = c;
+    p.presets = normalizePresets(p.presets);
+    await dbPut('projects', p);
+    changed = true;
+  }
+  if ('contractor' in S.board) { delete S.board.contractor; await saveBoard(); }
+  return changed;
 }
 function openProjectPicker() {
   let sh = null;
@@ -165,7 +180,7 @@ function openProjectEditor(proj, first = false) {
   iName.addEventListener('keydown', e => { if (e.key === 'Enter') save(); });
   const body = el('div', {},
     first ? el('p', { class: 'notice' }, '最初に工事を登録してください。工事名は黒板の「工事名」になります。') : null,
-    field('工事名（必須）', iName), field('工事場所', iPlace), field('施工者（黒板に出る既定値）', iCon),
+    field('工事名（必須）', iName), field('工事場所', iPlace), field('施工者（黒板と写真帳の表紙に出る）', iCon),
     iFrom ? field('黒板の候補（工種・測点・黒板セットなど）', iFrom) : null);
   sh = openSheet({
     title: proj ? '工事の編集' : '工事の登録', body,

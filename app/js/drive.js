@@ -2,12 +2,9 @@
 /* ドライブへ送る：写真と、工事・候補の控え。接続設定 */
 
 
-/* ・設定（工事・選択肢・黒板セット）：変更があれば、電波があるときに送る
-   ・写真：Wi-Fiのときだけ送る（モバイル回線では「今すぐ送る」で確認してから）
+/* ・写真と設定（工事・選択肢・黒板セット）：電波があれば、回線の種類を問わずすぐ送る。端末にしかない時間を短くするため（v013）
    ・送れなかった分は端末に残り、次の機会に自動で送り直す */
 const backupReady = () => !!(S.backup.enabled && S.backup.url && S.backup.key);
-function connType() { const c = navigator.connection; return c && c.type ? c.type : 'unknown'; }
-const wifiOK = () => !['cellular', 'bluetooth', 'wimax'].includes(connType()); // 種類が分からない（PCなど）ときは送る
 async function gasCall(payload, timeoutMs = 60000) {
   const ctl = new AbortController();
   const t = setTimeout(() => ctl.abort(), timeoutMs);
@@ -39,7 +36,7 @@ function syncDetailText() {
   const wait = S.photos.filter(m => !m.backedUp).length;
   return `状態：${S.syncState.text}${S.syncState.detail ? '（' + S.syncState.detail + '）' : ''}\n` +
     `ドライブ未送信の写真：${wait} 枚${S.settingsDirty ? '／設定の変更あり' : ''}\n` +
-    `回線：${navigator.onLine ? (wifiOK() ? 'Wi-Fiなど' : 'モバイル回線') : '圏外'}\n` +
+    `回線：${navigator.onLine ? 'つながっています' : '圏外'}\n` +
     `最後に確認：${S.lastSyncAt ? fmtDateTime(new Date(S.lastSyncAt)) : 'まだありません'}`;
 }
 function refreshSyncState() {
@@ -47,7 +44,6 @@ function refreshSyncState() {
   if (!backupReady()) { setSyncState(S.backup.url ? '停止中' : '未設定', '', '写真はこの端末にしか残りません'); return; }
   const wait = S.photos.filter(m => !m.backedUp).length;
   if (!navigator.onLine) { setSyncState(wait ? `圏外・${wait}枚待ち` : '圏外', 'wait', '電波がつながると送ります'); return; }
-  if (wait && !wifiOK()) { setSyncState(`Wi-Fi待ち ${wait}枚`, 'wait', '写真はWi-Fiのときに送ります'); return; }
   if (wait || S.settingsDirty) { setSyncState(wait ? `${wait}枚待ち` : '設定待ち', 'wait', wait ? '' : '写真は送信済みです。黒板の候補などの設定を送ります'); return; }
   if (S.shareErr) { setSyncState('エラー', 'err', S.shareErr); return; }
   if (S.photos.some(m => m.mk || unsavedText(m))) { setSyncState('記録待ち', 'wait', '直した内容を、ドライブに記録します'); return; }
@@ -60,7 +56,6 @@ function scheduleSync(ms) {
 function startSyncLoop() {
   window.addEventListener('online', () => scheduleSync(1500));
   window.addEventListener('offline', refreshSyncState);
-  if (navigator.connection && navigator.connection.addEventListener) navigator.connection.addEventListener('change', () => scheduleSync(2000));
   document.addEventListener('visibilitychange', () => { if (!document.hidden) scheduleSync(1500); });
   setInterval(() => { if (!document.hidden) syncNow(false); }, SYNC_INTERVAL);
   refreshSyncState();
@@ -101,13 +96,12 @@ async function sendMissingMeta() {
     await putPhotos(part.filter(m => S.photos.includes(m)));
   }
 }
-async function syncNow(mode) {
+async function syncNow(manual) {
   if (S.syncing) return;
-  const manual = !!mode;
   if (!backupReady()) { refreshSyncState(); if (manual) toast('バックアップ先が設定されていません'); return; }
   if (!navigator.onLine) { refreshSyncState(); if (manual) toast('電波がありません。つながったら自動で送ります'); return; }
   S.syncing = true;
-  let sent = 0;
+  let sent = 0, queue = [];
   try {
     // v005への移行前の内容を、控えとして一度だけ送る
     const pre = await kvGet('preMigration');
@@ -130,50 +124,49 @@ async function syncNow(mode) {
       }
     }
     await sendMissingMeta();
-    if (wifiOK() || mode === 'cellular') {
-      const queue = S.photos.filter(m => !m.backedUp).sort((a, b) => a.takenAt - b.takenAt);
-      for (const m of queue) {
-        if (!navigator.onLine) break;
-        if (!S.photos.includes(m)) continue; // 取り消し・削除された写真
-        const blob = await dbGet('images', m.id);
-        if (!blob) continue;
-        const proj = projectOf(m);
-        setSyncState(`送信中 ${sent + 1}/${queue.length}`, 'wait');
-        const projectName = proj ? (!isPhone() && proj.driveFolder) || proj.name : '工事';
-        const path = drivePath(m);
-        const rev = m.rev || 0;
-        const req = {
-          action: 'photo', projectName, path, data: await blobToBase64(blob),
-          meta: { seq: m.seq, kousyu: m.kousyu, syubetsu: m.syubetsu, saibetsu: m.saibetsu, sokuten: m.sokuten,
-            takenAtText: fmtDateTime(new Date(m.takenAt)), contractor: m.contractor, note: m.note },
-          app: appMeta(m),
-        };
-        // 黒板を直した写真：ドライブの古いファイルを消して置き換える（v004）
-        if (m.driveOld) { req.replace = true; req.oldProject = m.driveOld.project || projectName; req.oldPath = m.driveOld.path; }
-        // 届いたのに返事だけ途切れたときも、次は「差し替え」で送る（二重にならない・直した内容が抜けない）（v008）
+    queue = S.photos.filter(m => !m.backedUp && (manual || m.id !== S.undoId)).sort((a, b) => a.takenAt - b.takenAt);
+    for (const m of queue) {
+      if (!navigator.onLine) break;
+      if (!S.photos.includes(m)) continue; // 取り消し・削除された写真
+      const blob = await dbGet('images', m.id);
+      if (!blob) continue;
+      const proj = projectOf(m);
+      setSyncState(`送信中 ${sent + 1}/${queue.length}`, 'wait');
+      const projectName = proj ? (!isPhone() && proj.driveFolder) || proj.name : '工事';
+      const path = drivePath(m);
+      const rev = m.rev || 0;
+      const req = {
+        action: 'photo', projectName, path, data: await blobToBase64(blob),
+        meta: { seq: m.seq, kousyu: m.kousyu, syubetsu: m.syubetsu, saibetsu: m.saibetsu, sokuten: m.sokuten,
+          takenAtText: fmtDateTime(new Date(m.takenAt)), contractor: m.contractor, note: m.note },
+        app: appMeta(m),
+      };
+      // 黒板を直した写真：ドライブの古いファイルを消して置き換える（v004）
+      if (m.driveOld) { req.replace = true; req.oldProject = m.driveOld.project || projectName; req.oldPath = m.driveOld.path; }
+      // 届いたのに返事だけ途切れたときも、次は「差し替え」で送る（二重にならない・直した内容が抜けない）（v008）
+      m.driveOld = { project: projectName, path };
+      await dbPut('photos', m);
+      const res = await gasCall(req, 120000);
+      m.metaSent = res.app ? 'ok' : '';
+      m.driveProject = projectName;
+      m.drivePath = path;
+      if ((m.rev || 0) !== rev) { // 送っている間に黒板を直した写真は、次の送信で置き換える（v007）
         m.driveOld = { project: projectName, path };
-        await dbPut('photos', m);
-        const res = await gasCall(req, 120000);
-        m.metaSent = res.app ? 'ok' : '';
-        m.driveProject = projectName;
-        m.drivePath = path;
-        if ((m.rev || 0) !== rev) { // 送っている間に黒板を直した写真は、次の送信で置き換える（v007）
-          m.driveOld = { project: projectName, path };
-          if (S.photos.includes(m)) await dbPut('photos', m);
-          scheduleSync(3000);
-          continue;
-        }
-        m.backedUp = true;
-        m.backedUpAt = Date.now();
-        delete m.driveOld;
         if (S.photos.includes(m)) await dbPut('photos', m);
-        sent++;
+        scheduleSync(3000);
+        continue;
       }
+      m.backedUp = true;
+      m.backedUpAt = Date.now();
+      delete m.driveOld;
+      if (S.photos.includes(m)) await dbPut('photos', m);
+      sent++;
     }
     S.lastSyncAt = Date.now();
     await kvSet('lastSyncAt', S.lastSyncAt);
     S.syncing = false;
     refreshSyncState();
+    if (S.photos.some(m => !m.backedUp && !queue.includes(m))) scheduleSync(SYNC_DELAY_AFTER_SHOT); // 送っている間に撮った写真
     if (manual) toast(sent ? `${sent} 枚をGoogleドライブに保存しました` : 'Googleドライブと同じ状態です');
   } catch (e) {
     S.syncing = false;
@@ -181,17 +174,6 @@ async function syncNow(mode) {
     if (manual) toast('送れませんでした：' + (e.message || e), 4000);
     scheduleSync(60000); // 1分後にもう一度
   }
-}
-async function sendNowManual() {
-  const wait = S.photos.filter(m => !m.backedUp).length;
-  if (wait && navigator.onLine && !wifiOK()) {
-    const v = await ask('モバイル回線です', `ドライブに送っていない写真が ${wait} 枚あります（約 ${fmtSize(wait * 300 * 1024)}）。\nモバイル回線で今すぐ送りますか？`,
-      [{ label: 'Wi-Fiまで待つ', value: 'settings' }, { label: '今すぐ送る', value: 'cellular', cls: 'primary' }]);
-    if (!v) return;
-    if (v === 'settings') { S.settingsDirty = true; return syncNow('manual'); }
-    return syncNow('cellular');
-  }
-  return syncNow('manual');
 }
 function markSettingsDirty() {
   S.settingsDirty = true;
@@ -221,10 +203,10 @@ async function applySettingsData(data, title) {
     const ps = normalizePresets(p.masters ? p.presets : data.presets);
     let ex = S.projects.find(x => x.id === p.id) || S.projects.find(x => x.name === p.name);
     if (ex) {
-      ex.name = String(p.name); ex.place = p.place || ''; ex.contractor = p.contractor || '';
+      ex.name = String(p.name); ex.place = p.place || ''; ex.contractor = contractorOf(p);
       ex.masters = m; ex.presets = ps; ex.presetIdx = -1;
     } else {
-      ex = { id: p.id || uid(), name: String(p.name), place: p.place || '', contractor: p.contractor || '', createdAt: p.createdAt || Date.now(), nextSeq: 1,
+      ex = { id: p.id || uid(), name: String(p.name), place: p.place || '', contractor: contractorOf(p), createdAt: p.createdAt || Date.now(), nextSeq: 1,
         masters: m, presets: ps, presetIdx: -1 };
       S.projects.push(ex);
     }
@@ -317,7 +299,7 @@ function renderBanner() {
   const days = pend.length ? Math.floor((Date.now() - pend.reduce((a, m) => Math.min(a, m.takenAt), Infinity)) / 86400000) : 0;
   const wb = $('#warnBanner');
   if (!backupReady()) wb.textContent = `⚠ ドライブへの保存が${S.backup.url ? '止まっています' : 'まだ設定されていません'}。写真はこの端末にしか残りません。ここをタップしてください。`;
-  else if (days >= WARN_DAYS) wb.textContent = `⚠ ドライブに送れていない写真が ${pend.length} 枚あります（いちばん古い写真は ${days} 日前）。この端末が壊れると消えます。Wi-Fiにつなぎ、ここをタップして送ってください。`;
+  else if (days >= WARN_DAYS) wb.textContent = `⚠ ドライブに送れていない写真が ${pend.length} 枚あります（いちばん古い写真は ${days} 日前）。この端末が壊れると消えます。電波のよいところで、ここをタップして送ってください。`;
   else wb.textContent = '';
   wb.classList.toggle('hidden', !wb.textContent);
 }

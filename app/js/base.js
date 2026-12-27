@@ -4,7 +4,7 @@
 const ASPECT = 4 / 3;              // 写真の比率（横:縦）
 const SYNC_DELAY_AFTER_SHOT = 8000; // 撮影後、取り消しの猶予（6秒）が過ぎてから送る
 const SYNC_INTERVAL = 120000;       // 2分ごとに未送信を確認
-const PRESET_KEYS = ['kousyu', 'syubetsu', 'saibetsu', 'contractor', 'note']; // 黒板セットに含める項目（測点は別に送る）
+const PRESET_KEYS = ['kousyu', 'syubetsu', 'saibetsu', 'note']; // 黒板セットに含める項目（測点は別に送る。施工者は工事に1つ）
 const BOARD_RATIO = 0.75;   // 黒板の 高さ / 幅
 const OUT_LONG = 1600;      // 保存画像の長辺(px)
 const THUMB_LONG = 320;     // サムネイルの長辺(px)
@@ -20,6 +20,7 @@ const S = {
   masters: null, board: null, boardPos: null,
   view: 'camera', stream: null, camStarting: false, torch: false,
   mode: 'live', still: null, stillUrl: null, stillDate: null,
+  undoId: null, // 「取り消す」が出ている間の写真。まだ送らない
   busy: false, sheets: [], thumbCache: new Map(), photoFilter: '',
   presets: [], presetIdx: -1, autoNext: false,
   dropped: [], // 取り込んだあとに削除した写真のid

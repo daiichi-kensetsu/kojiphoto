@@ -20,14 +20,13 @@ async function setBoardSize(key) {
   layoutStage();
   renderBoardPreview();
 }
-function boardContractor() { return S.board.contractor || (currentProject() ? currentProject().contractor : '') || ''; }
 
 /* 黒板の8行。撮影のときも、あとで直すときも、これを使う */
 const rowsOf = (project, b, date) => [
   ['工事名', project ? project.name : ''], ['工種', b.kousyu], ['種別', b.syubetsu], ['細別', b.saibetsu],
   ['測点', b.sokuten], ['撮影日', fmtDate(date)], ['施工者', b.contractor], ['備考', b.note],
 ];
-const boardRows = date => rowsOf(currentProject(), { ...S.board, contractor: boardContractor() }, date);
+const boardRows = date => rowsOf(currentProject(), { ...S.board, contractor: (currentProject() || {}).contractor }, date); // 施工者は工事に1つ（v013）
 
 /* 黒板の描画（プレビューと保存画像で同じ関数を使う＝見たまま保存） */
 function drawBoard(ctx, x, y, w, h, rows) {
@@ -86,6 +85,7 @@ function optionsFor(k) {
   if (k === 'kousyu') return S.masters.kousyu.map(n => n.name);
   if (k === 'syubetsu') { const n = findNode(S.masters.kousyu, [b.kousyu]); return n ? n.children.map(x => x.name) : []; }
   if (k === 'saibetsu') { const n = findNode(S.masters.kousyu, [b.kousyu, b.syubetsu]); return n ? n.children.map(x => x.name) : []; }
+  if (k === 'contractor') return [(currentProject() || {}).contractor].filter(Boolean); // 写真の黒板を直すとき
   return S.masters[k] || [];
 }
 function openBoardEditor() {
@@ -99,8 +99,8 @@ function openBoardEditor() {
       el('button', { class: 'btn', type: 'button', onclick: async () => { if (await registerPreset()) render(); } }, '⭐ 今の内容をセットに登録')));
     body.append(fieldRow('工事名', p && p.name, '未登録', () => { closeSheet(sh); openProjectPicker(); }));
     for (const k of BOARD_KEYS) {
-      const val = k === 'contractor' ? boardContractor() : S.board[k];
-      body.append(fieldRow(FIELD_LABELS[k], val, 'タップして選ぶ', () => pickField(k).then(render)));
+      if (k === 'contractor') body.append(fieldRow('施工者', p && p.contractor, '工事の設定で入れる', () => { closeSheet(sh); openProjectEditor(p); }));
+      else body.append(fieldRow(FIELD_LABELS[k], S.board[k], 'タップして選ぶ', () => pickField(k).then(render)));
     }
     body.append(el('div', { class: 'field-row static' }, el('span', { class: 'f-label' }, '撮影日'),
       el('span', { class: 'f-value' }, fmtDate(previewDate()) + '（自動）')));
@@ -109,7 +109,7 @@ function openBoardEditor() {
   sh = openSheet({
     title: '黒板の入力', body,
     footer: [el('button', { class: 'btn', type: 'button', onclick: async () => {
-      if (await confirmDlg('黒板を空にする', '工種〜備考の入力を消します（工事名は残ります）。', '空にする', 'danger')) {
+      if (await confirmDlg('黒板を空にする', '工種〜備考の入力を消します（工事名と施工者は残ります）。', '空にする', 'danger')) {
         S.board = emptyBoard(); await saveBoard(); renderBoardPreview(); renderCamBars(); render();
       }
     } }, '入力を消す'),
@@ -118,7 +118,7 @@ function openBoardEditor() {
 }
 async function pickField(k) {
   const B = curB();
-  const v = await openPicker({ title: FIELD_LABELS[k] + 'を選ぶ', options: optionsFor(k), value: B[k], kind: k });
+  const v = await openPicker({ title: FIELD_LABELS[k] + 'を選ぶ', options: optionsFor(k), value: B[k], kind: k === 'contractor' ? null : k });
   if (v === null) return;
   B[k] = v;
   let next = null;
@@ -263,7 +263,7 @@ function openPresetPicker() {
     el('button', { class: 'btn', type: 'button', onclick: () => { closeSheet(sh); openPresetEditor(); } }, '✎ 並べ替え・削除')));
   const list = el('div', { class: 'pick-list' });
   if (!S.presets.length) {
-    list.append(el('p', { class: 'muted' }, 'よく使う黒板（工種・種別・細別・施工者・備考の組み合わせ）を登録しておくと、撮影画面で左右にスワイプするだけで切り替えられます。\n\n① 黒板入力で内容を選ぶ\n② 「＋ 今の黒板を登録」を押す'));
+    list.append(el('p', { class: 'muted' }, 'よく使う黒板（工種・種別・細別・備考の組み合わせ）を登録しておくと、撮影画面で左右にスワイプするだけで切り替えられます。\n\n① 黒板入力で内容を選ぶ\n② 「＋ 今の黒板を登録」を押す'));
   }
   const ci = currentPresetIndex();
   S.presets.forEach((p, i) => list.append(el('button', {

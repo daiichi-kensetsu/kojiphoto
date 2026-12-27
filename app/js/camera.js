@@ -207,7 +207,7 @@ async function capture() {
     const meta = {
       id: uid(), projectId: proj.id, seq, takenAt: takenAt.getTime(),
       kousyu: b.kousyu, syubetsu: b.syubetsu, saibetsu: b.saibetsu, sokuten: b.sokuten,
-      contractor: boardContractor(), note: b.note,
+      contractor: proj.contractor || '', note: b.note,
       width: W, height: H, size: blob.size, source: S.mode === 'still' ? 'file' : 'camera',
       backedUp: false, backedUpAt: 0,
       board: { x: p.x, y: p.y, w: p.w }, // 黒板の位置と大きさ（後から同じ位置に描き直すため）
@@ -292,13 +292,14 @@ function showUndoCard(meta, thumbBlob, prevSokuten, advanced) {
   $('#undoTitle').textContent = `写真 ${meta.seq} を保存しました`;
   $('#undoSub').textContent = advanced ? `次の測点：${S.board.sokuten}` : [meta.kousyu, meta.sokuten].filter(Boolean).join('　');
   card.classList.remove('hidden');
+  S.undoId = meta.id;
   S.undo = async () => {
-    S.undo = null;
+    S.undo = S.undoId = null;
     card.classList.add('hidden');
     await undoPhoto(meta, prevSokuten, advanced);
   };
   clearTimeout(undoTimer);
-  undoTimer = setTimeout(() => { card.classList.add('hidden'); S.undo = null; }, 6000);
+  undoTimer = setTimeout(() => { card.classList.add('hidden'); S.undo = S.undoId = null; }, 6000);
 }
 async function undoPhoto(meta, prevSokuten, advanced) {
   await removeLocal(meta);
