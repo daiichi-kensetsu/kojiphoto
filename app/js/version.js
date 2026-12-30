@@ -1,2 +1,2 @@
 // 版の番号はここだけに書く（画面とサービスワーカーの両方が読む）
-const APP_VERSION = 'v014';
+const APP_VERSION = 'v015';

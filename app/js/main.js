@@ -85,6 +85,7 @@ async function init() {
   S.settingsDirty = !!(await kvGet('settingsDirty'));
   S.lastSyncAt = (await kvGet('lastSyncAt')) || 0;
   S.dropped = (await kvGet('dropped')) || [];
+  S.moves = (await kvGet('moves')) || [];
   S.deviceName = await kvGet('deviceName');
   if (!S.deviceName) {
     S.deviceName = '端末' + Math.random().toString(36).slice(2, 5).toUpperCase();

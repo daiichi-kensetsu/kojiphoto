@@ -215,7 +215,10 @@ async function deletePhoto(m) {
     : `写真 ${m.seq} を削除します。${notSaved(m) ? `\n⚠ この写真はまだドライブに送っていません。` : ''}\n元に戻せません。`, '削除する', 'danger');
   if (!ok) return false;
   if (viaDrive) {
-    try { await inShare(() => sendEdits(projectOf(m), [{ id: m.id, del: true }])); }
+    try {
+      const r = await inShare(() => sendEdits(projectOf(m), [{ id: m.id, del: true }]));
+      if (r.some(x => x.moved)) { scheduleShare(300); throw new Error('ほかのパソコンで、別の工事へ移されています'); }
+    }
     catch (e) { await alertDlg('削除できませんでした', `${e.message || e}\n写真はそのまま残っています。`); return false; }
   }
   await removeLocal(m);

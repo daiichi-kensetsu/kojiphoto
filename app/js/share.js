@@ -21,6 +21,7 @@ function cleanPhotoMeta(p) {
 async function importFromDrive() {
   if (S.busy) return;
   if (!backupReady()) { await alertDlg('接続設定が必要です', 'スマホと同じ「設定リンク」を、このパソコンのChromeでも一度開いてください。'); return; }
+  if (await movesPending()) return;
   let target = null;
   S.busy = true;
   try { target = await importFromDriveMain(); }
@@ -54,13 +55,14 @@ async function importFromDriveMain() {
   } finally { pg.close(); }
   const have = new Set(S.photos.map(m => m.id)), seen = new Set();
   const fresh = [], dropped = [];
-  let noId = 0, exist = 0;
+  let noId = 0, exist = 0, moving = 0;
   for (const f of files) {
     const m = f.app ? cleanPhotoMeta({ ...f.app, file: f.name }) : null;
     if (!m) { noId++; continue; }
     if (seen.has(m.id)) continue; // 同じ写真が2つあっても1枚だけ
     seen.add(m.id);
-    if (have.has(m.id)) exist++;
+    if (edits[m.id] && edits[m.id].moved) moving++; // ほかのパソコンが、別の工事へ移している途中
+    else if (have.has(m.id)) exist++;
     else { const e = edits[m.id] || null; (S.dropped.includes(m.id) || (e && e.del) ? dropped : fresh).push({ m, f, e }); }
   }
   const buttons = [{ label: 'やめる', value: null }];
@@ -70,6 +72,7 @@ async function importFromDriveMain() {
   const v = await ask('ドライブからの取り込み',
     `${folder}\n\n新しい写真：${fresh.length}枚\nすでに入っている写真：${exist}枚（直した内容は消えません）` +
     (dropped.length ? `\n前に削除した写真：${dropped.length}枚` : '') +
+    (moving ? `\n別の工事へ移している途中の写真：${moving}枚` : '') +
     (noId ? `\n⚠ まだ取り込めない写真：${noId}枚\n　撮ったスマホで工事写真を開き、「☁ 済み」になってから、もう一度押してください。` : ''), buttons);
   if (!v) return null;
   const todo = v === 'all' ? [...fresh, ...dropped] : fresh;
@@ -193,6 +196,7 @@ async function shareNow() {
   const ids = new Set(S.photos.filter(m => m.mk).map(m => m.projectId));
   if (S.currentId) ids.add(S.currentId);
   try {
+    if (S.moves.length) await runMoves(); // 途中で切れた移動の続き
     for (const p of S.projects.filter(x => ids.has(x.id))) await shareProject(p);
     S.shareErr = '';
   } catch (e) { S.shareErr = e.message || String(e); }
@@ -246,6 +250,9 @@ async function shareMain(projectId) {
   }
   await sendMarks(projectId);
   if (changed) {
+    const gone = Object.values(r.photos).filter(x => x.moved).sort((a, b) => b.n - a.n)[0]; // 見ていた工事の写真が全部移されたら、移った先を開く
+    const to = gone && S.currentId === projectId && !photosIn(projectId).length && !S.sheets.length && S.projects.find(p => folderOf(p) === gone.moved);
+    if (to) { await setCurrent(to.id); toast(`写真が「${to.name}」へ移されました`, 4000); }
     renderTop();
     if (S.view === 'photos' && !S.drag) renderPhotos();
     if (S.viewer) S.viewer.refresh();
@@ -254,6 +261,7 @@ async function shareMain(projectId) {
 
 /* ドライブの記録1件を、この端末の写真に反映する。変わったら true */
 async function applyRec(m, rec) {
+  if (rec.moved) { await followMove(m, rec); return true; }
   if (rec.del) { await removeLocal(m); return true; }
   let ch = false;
   if (rec.v) {
@@ -324,7 +332,8 @@ async function saveTextMain(items, onProgress, old) {
   let results = await sendEdits(p, items.map(pack));
   while (results.length) {
     await accept(results.filter(r => r.ok));
-    const gone = results.filter(r => r.gone);
+    for (const r of results.filter(x => x.moved)) { const { m } = byId.get(r.id); await followMove(m, r.rec); res.failed.push(`写真${m.seq}：「${r.rec.movedName}」へ移されていたため、直していません。もう一度直してください`); }
+    const gone = results.filter(r => r.gone && !r.moved);
     for (const r of gone) { const x = byId.get(r.id); await removeLocal(x.m); res.other++; res.failed.push(`写真${x.m.seq}：「${r.rec.delBy || 'ほかのパソコン'}」が削除しました`); }
     const conf = results.filter(r => r.conflict);
     if (!conf.length) break;
@@ -416,11 +425,12 @@ async function sendMarks(projectId) {
   const list = S.photos.filter(m => m.projectId === projectId && m.mk && shared(m));
   if (!list.length) return;
   const sent = list.map(m => ({ m, mk: { ...m.mk } }));
-  await sendEdits(S.projects.find(x => x.id === projectId), sent.map(({ m, mk }) => ({
+  const res = await sendEdits(S.projects.find(x => x.id === projectId), sent.map(({ m, mk }) => ({
     id: m.id, ...Object.fromEntries(MARK_KEYS.filter(k => mk[k]).map(k => [k, MARKS[k].value(m)])),
   })));
+  const moved = new Set(res.filter(x => x.moved).map(x => x.id)); // 別の工事へ移されていた写真は、移ってから送る
   sent.forEach(({ m, mk }) => { // 送っている間にまた変えた分は残し、次に送る
-    if (!m.mk) return;
+    if (!m.mk || moved.has(m.id)) return;
     for (const k of Object.keys(mk)) if (m.mk[k] === mk[k]) delete m.mk[k];
     if (!Object.keys(m.mk).length) delete m.mk;
   });

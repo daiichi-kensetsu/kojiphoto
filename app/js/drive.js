@@ -48,6 +48,7 @@ function refreshSyncState() {
   if (S.saving.size) { setSyncState(`${S.saving.size}枚を記録中`, 'wait', '直した黒板を、ドライブに記録しています。終わるまで閉じないでください'); return; }
   if (S.shareErr) { setSyncState('エラー', 'err', S.shareErr); return; }
   if (S.photos.some(m => m.mk || unsavedText(m))) { setSyncState('記録待ち', 'wait', '直した内容を、ドライブに記録します'); return; }
+  if (S.moves.length) { setSyncState('移動待ち', 'wait', '工事を変えた写真を、ドライブでも移します'); return; }
   setSyncState('済み', 'ok', '');
 }
 function scheduleSync(ms) {

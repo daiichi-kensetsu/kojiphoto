@@ -155,6 +155,8 @@ function openProjectEditor(proj, first = false) {
   const save = async () => {
     const name = iName.value.trim();
     if (!name) { toast('工事名を入力してください'); iName.focus(); return; }
+    const now = S.projects.find(x => x.id === p.id);
+    if (now && !await renameProject(now, name)) return; // 名前が変わるときは、写真も付け替える（v015）
     p.name = name;
     p.place = iPlace.value.trim();
     p.contractor = iCon.value.trim();
@@ -190,7 +192,7 @@ function openProjectEditor(proj, first = false) {
   setTimeout(() => iName.focus(), 120);
 }
 async function deleteProject(p) {
-  if (stillSaving()) return;
+  if (stillSaving() || await movesPending()) return;
   const list = photosIn(p.id);
   const pend = list.filter(notSaved).length;
   const ok = await confirmDlg('工事の削除',

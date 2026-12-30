@@ -27,6 +27,7 @@ const S = {
   shareChain: Promise.resolve(), shareTimer: null, shareErr: '', later: new Set(), // 直した内容の共有（v009）
   saving: new Map(), saveOn: false, // 黒板を直して、ドライブへの記録を待っている写真（v014）
   viewer: null, // 開いている「1枚の表示」
+  moves: [], moveRun: null, // 工事の移動で、ドライブにまだ残っている仕事（v015）
   organize: false, sel: new Set(), drag: null, // 写真の整理（v007）
   backup: { url: '', key: '', enabled: false }, settingsDirty: false, syncing: false, syncTimer: null,
   syncState: { text: '未設定', cls: '', detail: '' }, lastSyncAt: 0,

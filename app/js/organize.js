@@ -22,7 +22,8 @@ function organizeBar(groups) {
       act('◀ 前へ', () => moveSelected(-1)), act('後へ ▶', () => moveSelected(1)),
       act('🏷 分類を変える', openCatPicker),
       act('⇔ 着手前と完成を組にする', setPair), act('組を自動に戻す', clearPair),
-      act('✎ 黒板をまとめて変更', openBulkEditor)),
+      act('✎ 黒板をまとめて変更', openBulkEditor),
+      act('📁 別の工事へ移す', openMovePicker)),
     el('div', { class: 'muted' }, '写真をクリックして選びます。ドラッグしても並べ替えられます（同じ組の中）。'));
 }
 function toggleSelect(id) {

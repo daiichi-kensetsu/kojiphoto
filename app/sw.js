@@ -23,6 +23,7 @@ const FILES = [
   './js/export.js',
   './js/drive.js',
   './js/share.js',
+  './js/move.js',
   './js/settings.js',
   './js/main.js',
 ];
