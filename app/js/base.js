@@ -25,6 +25,8 @@ const S = {
   presets: [], presetIdx: -1, autoNext: false,
   dropped: [], // 取り込んだあとに削除した写真のid
   shareChain: Promise.resolve(), shareTimer: null, shareErr: '', later: new Set(), // 直した内容の共有（v009）
+  saving: new Map(), saveOn: false, // 黒板を直して、ドライブへの記録を待っている写真（v014）
+  viewer: null, // 開いている「1枚の表示」
   organize: false, sel: new Set(), drag: null, // 写真の整理（v007）
   backup: { url: '', key: '', enabled: false }, settingsDirty: false, syncing: false, syncTimer: null,
   syncState: { text: '未設定', cls: '', detail: '' }, lastSyncAt: 0,

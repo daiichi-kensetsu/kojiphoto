@@ -36,6 +36,7 @@ function bindUI() {
     await kvSet('autoNext', S.autoNext);
     toast(S.autoNext ? '撮影するたびに次の測点へ進みます' : '測点は自動で進みません');
   });
+  window.addEventListener('beforeunload', e => { if (S.saving.size || (S.viewer && S.viewer.dirty())) e.preventDefault(); }); // 直した黒板を記録し終える前に閉じようとしたら、確かめる（v014）
   $('#undoBtn').addEventListener('click', () => { if (S.undo) S.undo(); });
   renderCamBars();
 }

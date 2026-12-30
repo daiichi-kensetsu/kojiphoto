@@ -307,7 +307,7 @@ function albumCard(proj, all) {
     el('div', { id: 'albumArea' }));
 }
 async function makeAlbum(projectId, kind) {
-  if (S.busy) return;
+  if (S.busy || stillSaving()) return;
   const proj = () => S.projects.find(p => p.id === projectId);
   const mine = () => photosIn(projectId);
   if (!await refreshBeforeOutput(proj(), mine())) return;

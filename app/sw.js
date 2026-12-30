@@ -17,6 +17,7 @@ const FILES = [
   './js/board.js',
   './js/camera.js',
   './js/photos.js',
+  './js/viewer.js',
   './js/organize.js',
   './js/album.js',
   './js/export.js',

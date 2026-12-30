@@ -248,6 +248,7 @@ async function shareMain(projectId) {
   if (changed) {
     renderTop();
     if (S.view === 'photos' && !S.drag) renderPhotos();
+    if (S.viewer) S.viewer.refresh();
   }
 }
 
@@ -345,8 +346,53 @@ function askConflict(list, old) {
     [{ label: '決めない', value: null }, { label: '相手の内容を残す', value: 'theirs', cls: old ? 'primary' : '' }, { label: 'あなたの内容を残す', value: 'mine', cls: old ? '' : 'primary' }]);
 }
 
-/* 直す前に最新にする。つながらないときは直せない */
+/* 黒板を直した写真を、裏でドライブに記録する。待たずに次の写真へ進める（v014）
+   ドライブに記録できたときだけ、この端末の写真に反映するのは同じ。待っている間に増えた分は、次の1回でまとめて送る */
+function saveLater(m, v, base) {
+  S.saving.set(m.id, { m, v, base });
+  refreshSyncState();
+  if (!S.saveOn) runSaves();
+}
+async function runSaves() {
+  const bad = [];
+  S.saveOn = true;
+  try {
+    while (S.saving.size) {
+      const all = [...S.saving.values()], jobs = all.filter(j => j.m.projectId === all[0].m.projectId);
+      const drop = () => jobs.forEach(j => { if (S.saving.get(j.m.id) === j) S.saving.delete(j.m.id); });
+      try {
+        const r = await saveText(jobs.map(j => ({ ...j })));
+        bad.push(...r.failed);
+        if (r.later) bad.push(`どちらを残すか決めなかった ${r.later}枚は、直していません`);
+        for (const j of jobs) { // 送っている間に、同じ写真をもう一度直した分は残し、次に送る
+          const cur = S.saving.get(j.m.id);
+          if (cur && cur !== j && sameText(textOf(j.m), j.v)) cur.base = j.m.sn || 0;
+        }
+        drop();
+      } catch (e) {
+        const nos = jobs.map(j => j.m.seq);
+        const v = await ask('黒板をドライブに記録できませんでした',
+          `${e.message || e}\n\n写真 ${nos.slice(0, 20).join('・')}${nos.length > 20 ? ' など' : ''}（${nos.length}枚）の直した内容は、まだ記録していません。`,
+          [{ label: '直した内容を捨てる', value: 'drop', cls: 'danger' }, { label: 'もう一度記録する', value: 'retry', cls: 'primary' }]);
+        if (v === 'drop') drop();
+      }
+      refreshSyncState();
+      if (S.viewer) S.viewer.refresh();
+    }
+  } finally { S.saveOn = false; }
+  renderTop();
+  if (S.view === 'photos' && !S.drag) renderPhotos();
+  if (bad.length) alertDlg('直っていない写真があります', bad.slice(0, 10).join('\n'));
+}
+/* 記録が終わるまで待ってもらう操作（まとめて変更・削除・書き出し）の前に使う */
+function stillSaving() {
+  if (S.saving.size) toast('直した黒板をドライブに記録しています。終わってから、もう一度押してください', 4000);
+  return S.saving.size > 0;
+}
+
+/* まとめて直す前に最新にする。つながらないときは直せない */
 async function latestBeforeEdit(list) {
+  if (stillSaving()) return false;
   const p = list.some(shared) ? projectOf(list.find(shared)) : null;
   if (!p) return true;
   const pg = openProgress('最新の内容を確認しています');

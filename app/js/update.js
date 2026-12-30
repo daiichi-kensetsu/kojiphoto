@@ -7,7 +7,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
     if (first) { first = false; return; }
     const reload = () => {
       let working = false; // 撮影・送信・入力の途中では切り替えない
-      try { working = S.busy || S.syncing || S.organize || S.mode === 'still' || S.sheets.length > 0; } catch (e) { /* 起動に失敗しているときは、すぐ切り替える */ }
+      try { working = S.busy || S.syncing || S.organize || S.mode === 'still' || S.sheets.length > 0 || S.saving.size > 0; } catch (e) { /* 起動に失敗しているときは、すぐ切り替える */ }
       if (working) setTimeout(reload, 2000); else location.reload();
     };
     reload();

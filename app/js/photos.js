@@ -1,5 +1,5 @@
 'use strict';
-/* 写真：7つの分類と並び順、一覧、1枚の表示、撮影後の黒板の修正、削除 */
+/* 写真：7つの分類と並び順、一覧、黒板の描き直し、削除 */
 
 
 /* m.cat＝パソコンで選んだ分類（1〜7）。なければ、黒板の備考などの言葉から自動で決める。0＝未分類（最後に並べる） */
@@ -143,7 +143,7 @@ function renderPhotos() {
       const img = el('img', { class: 'ph-img', alt: '', 'data-id': m.id, draggable: 'false' });
       if (io) io.observe(img); else thumbUrl(m.id).then(u => { if (u) img.src = u; });
       const item = el('button', { class: 'ph-item' + (skipped(m) ? ' skip' : ''), type: 'button', 'data-pid': m.id,
-        onclick: () => (S.organize ? toggleSelect(m.id) : openViewer(m)) },
+        onclick: () => (S.organize ? toggleSelect(m.id) : openViewer(m, groups.flatMap(x => x.items))) },
         img,
         notSaved(m) ? el('span', { class: 'badge-new' }, '未送信') : null,
         skipped(m) ? el('span', { class: 'badge-skip' }, '写真帳に使わない') : null,
@@ -165,113 +165,9 @@ function renderPhotos() {
   if (S.organize) refreshSelection();
   $('#main').scrollTop = scroll;
 }
-function photoState(m) {
-  if (boardLocked(m)) return 'ドライブへ送信済み（黒板の修正はパソコンで）';
-  if (!shared(m)) return 'まだドライブへ送っていません';
-  if (!m.editBy) return 'ドライブの写真（黒板は撮影したときのまま）';
-  return `「${m.editBy}」が黒板を修正（${recorded(m) ? 'ドライブに記録済み' : 'まだ記録していません'}）`;
-}
-async function openViewer(m) {
-  const blob = await dbGet('images', m.id);
-  if (!blob) { toast('画像が見つかりません'); return; }
-  const url = URL.createObjectURL(blob);
-  const rows = [
-    ['写真番号', String(m.seq)], ['端末', m.device || 'この端末'], ['工種', m.kousyu], ['種別', m.syubetsu], ['細別', m.saibetsu], ['測点', m.sokuten],
-    ['撮影日時', fmtDateTime(new Date(m.takenAt))], ['施工者', m.contractor], ['備考', m.note],
-    ['分類', `${CATS[catOf(m)]}（${m.cat ? '手で変更' : '自動'}）`],
-    ...(isPhone() ? [] : [['写真帳', m.skip ? '使わない' : '使う']]),
-    ['状態', photoState(m)], ['画像', `${m.width}×${m.height}　${fmtSize(m.size)}`],
-  ];
-  let sh = null;
-  const close = () => { URL.revokeObjectURL(url); closeSheet(sh); };
-  sh = openSheet({
-    title: `写真 ${m.seq}`, wide: true,
-    body: el('div', {}, el('img', { class: 'viewer-img', src: url, alt: '' }),
-      el('table', { class: 'meta-table' }, rows.map(([k, val]) => el('tr', {}, el('th', {}, k), el('td', {}, val || '—'))))),
-    footer: [
-      el('button', { class: 'btn danger', type: 'button', onclick: async () => { if (await deletePhoto(m)) close(); } }, '🗑 削除'),
-      el('button', { class: 'btn', type: 'button', onclick: () => shareOrDownload(new File([blob], photoFileName(m), { type: 'image/jpeg' })) }, '↗ 共有'),
-      el('button', { class: 'btn', type: 'button', onclick: async () => { if (await openPhotoBoardEditor(m)) { close(); if (S.photos.includes(m)) openViewer(m); } } }, '✎ 黒板を修正'),
-      el('button', { class: 'btn primary', type: 'button', onclick: close }, '閉じる'),
-    ],
-    onClose: close,
-  });
-}
 
 /* 撮影時の黒板の位置・大きさ（m.board）に、直した黒板をそのまま上から描き直す。
    黒板は不透明なので、古い黒板は完全に隠れる。写真番号・撮影日時は変えない。 */
-const boardLocked = m => isPhone() && !m.imported && !!(m.backedUp || m.drivePath);
-const LOCK_MSG = 'ドライブへ送った写真の黒板は、パソコンで直してください。\nパソコンの「☁ ドライブから取り込む」で取り込むと直せます。';
-async function openPhotoBoardEditor(m) {
-  if (boardLocked(m)) {
-    alertDlg('スマホでは修正できません', LOCK_MSG);
-    return Promise.resolve(false);
-  }
-  if (!m.board) {
-    alertDlg('黒板を修正できません', 'この写真には黒板の位置が記録されていないため、描き直せません（初めのころの版で撮った写真）。');
-    return Promise.resolve(false);
-  }
-  if (!await latestBeforeEdit([m])) return false;
-  if (!S.photos.includes(m)) { toast('この写真は、ほかのパソコンで削除されました', 4000); return true; }
-  const base = m.sn || 0; // 直し始めたときの状態（v009）
-  const keys = BOARD_KEYS;
-  S.editBoard = Object.fromEntries(keys.map(k => [k, m[k] || '']));
-  return new Promise(resolve => {
-    let done = false, sh = null;
-    const body = el('div', { class: 'field-list' });
-    const fin = v => { if (done) return; done = true; S.editBoard = null; closeSheet(sh); resolve(v); };
-    const render = () => {
-      body.innerHTML = '';
-      body.append(el('p', { class: 'muted' }, `写真 ${m.seq} の黒板を直します。保存すると、写真の黒板が描き直されます（元の黒板は残りません）。`));
-      body.append(el('button', { class: 'btn', type: 'button', style: 'margin-bottom:8px', onclick: async () => {
-        const p = await pickPresetOnly();
-        if (!p) return;
-        PRESET_KEYS.forEach(k => { if (k === 'note' && !p.board.note) return; S.editBoard[k] = p.board[k] || ''; });
-        render();
-      } }, '📋 黒板セットから選ぶ'));
-      for (const k of keys) {
-        const val = S.editBoard[k];
-        body.append(fieldRow(FIELD_LABELS[k], val, 'タップして選ぶ', () => pickField(k).then(render)));
-      }
-      body.append(el('div', { class: 'field-row static' }, el('span', { class: 'f-label' }, '撮影日'),
-        el('span', { class: 'f-value' }, fmtDate(new Date(m.takenAt)) + '（変わりません）')));
-    };
-    render();
-    sh = openSheet({
-      title: `写真 ${m.seq} の黒板を修正`, body,
-      footer: [
-        el('button', { class: 'btn', type: 'button', onclick: () => fin(false) }, 'キャンセル'),
-        el('button', { class: 'btn primary', type: 'button', onclick: async () => {
-          const nb = S.editBoard;
-          if (!nb || S.busy) return;
-          if (keys.every(k => (nb[k] || '') === (m[k] || ''))) { fin(false); return; }
-          S.busy = true;
-          try {
-            if (shared(m)) {
-              toast('ドライブに記録しています…', 60000);
-              const r = await saveText([{ m, v: { ...nb }, base }]);
-              renderTop();
-              rerenderView();
-              if (!S.photos.includes(m)) { toast(r.failed[0], 4000); fin(true); return; } // 先に削除されていた
-              if (r.failed.length) throw new Error(r.failed[0]);
-              if (r.later) { toast('保存していません'); return; }
-              toast(r.other ? 'ほかのパソコンの内容にしました' : `写真 ${m.seq} の黒板を直しました`);
-              fin(true);
-              return;
-            }
-            await redrawPhotoBoard(m, nb);
-            toast(`写真 ${m.seq} の黒板を直しました`);
-            fin(true);
-          } catch (e) {
-            toast('直せませんでした：' + (e.message || e), 4000);
-          } finally { S.busy = false; }
-        } }, '保存'),
-      ],
-      onClose: () => fin(false),
-    });
-  });
-}
-
 /* 写真の黒板の位置に、nb の文字の黒板を上から描く */
 async function drawOnPhoto(blob, m, nb) {
   const bmp = await createImageBitmap(blob);
@@ -311,6 +207,7 @@ async function redrawPhotoBoard(m, nb, quiet = false) {
   scheduleSync(3000);
 }
 async function deletePhoto(m) {
+  if (stillSaving()) return false;
   const viaDrive = shared(m);
   if (viaDrive && !canMark([m])) return false;
   const ok = await confirmDlg('写真の削除', viaDrive

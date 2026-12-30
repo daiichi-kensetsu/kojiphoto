@@ -22,7 +22,7 @@ function organizeBar(groups) {
       act('◀ 前へ', () => moveSelected(-1)), act('後へ ▶', () => moveSelected(1)),
       act('🏷 分類を変える', openCatPicker),
       act('⇔ 着手前と完成を組にする', setPair), act('組を自動に戻す', clearPair),
-      act('✎ 工種などをまとめて変更', openBulkEditor)),
+      act('✎ 黒板をまとめて変更', openBulkEditor)),
     el('div', { class: 'muted' }, '写真をクリックして選びます。ドラッグしても並べ替えられます（同じ組の中）。'));
 }
 function toggleSelect(id) {
@@ -155,9 +155,9 @@ async function savePair(list, msg) {
   renderPhotos();
   toast(msg, 4000);
 }
-const groupKey = m => JSON.stringify([m.kousyu || '未分類', m.syubetsu || '', m.saibetsu || '']);
 
-/* 選んだ写真の工種・種別・細別をまとめて変え、黒板も描き直す */
+/* 選んだ写真の黒板をまとめて変え、描き直す。変えたい項目だけ選ぶ。工種・種別・細別は1組として扱う */
+const BULK_PARTS = [TREE_KEYS, ['sokuten'], ['note']];
 async function openBulkEditor() {
   if (!await latestBeforeEdit(selectedPhotos())) return;
   const list = selectedPhotos();
@@ -166,29 +166,30 @@ async function openBulkEditor() {
   const none = list.length - can.length;
   if (!can.length) { alertDlg('変更できません', '選んだ写真には黒板の位置が記録されていないため、描き直せません（初めのころの版で撮った写真）。'); return; }
   const bases = new Map(can.map(m => [m.id, m.sn || 0])); // 直し始めたときの状態（v009）
-  const keys = TREE_KEYS;
-  const mixed = new Set(can.map(groupKey)).size > 1;
-  S.editBoard = Object.fromEntries(keys.map(k => [k, mixed ? '' : can[0][k] || '']));
+  const touched = new Set(); // 変えることにした組
+  const mixed = part => can.some(m => part.some(k => (m[k] || '') !== (can[0][k] || '')));
+  S.editBoard = Object.fromEntries(BULK_PARTS.flatMap(part => part.map(k => [k, mixed(part) ? '' : can[0][k] || ''])));
   const body = el('div', { class: 'field-list' });
   let sh = null;
   const close = () => { S.editBoard = null; closeSheet(sh); };
   const render = () => {
     body.innerHTML = '';
-    body.append(el('p', { class: 'muted' }, `選んだ ${can.length} 枚を、下の工種・種別・細別にそろえ、写真の黒板も描き直します（元の黒板は残りません）。測点・施工者・備考・撮影日は変わりません。` +
-      (none ? `\n⚠ ほかの ${none} 枚は、黒板の位置が記録されていないため変えません。` : '') +
-      (mixed ? '\n今は写真ごとに工種などが違います。' : '')));
-    keys.forEach(k => {
-      const val = S.editBoard[k];
-      body.append(fieldRow(FIELD_LABELS[k], val, '空欄（タップして選ぶ）', () => pickField(k).then(() => { if (S.editBoard) render(); })));
-    });
+    body.append(el('p', { class: 'muted', style: 'white-space:pre-line' }, `選んだ ${can.length} 枚のうち、下で選んだ項目だけをそろえ、写真の黒板も描き直します。選ばない項目、施工者、撮影日は変わりません。` +
+      (none ? `\n⚠ ほかの ${none} 枚は、黒板の位置が記録されていないため変えません。` : '')));
+    BULK_PARTS.forEach(part => part.forEach(k => {
+      const on = touched.has(part), val = S.editBoard[k];
+      body.append(fieldRow(FIELD_LABELS[k], on ? val || '（空欄にする）' : '', `変えない（今：${mixed(part) ? '写真ごとに違う' : val || '空欄'}）`,
+        () => pickField(k).then(ok => { if (!S.editBoard) return; if (ok) touched.add(part); render(); })));
+    }));
   };
   render();
   sh = openSheet({
-    title: '工種などをまとめて変更', body, onClose: close,
+    title: '黒板をまとめて変更', body, onClose: close,
     footer: [el('button', { class: 'btn', type: 'button', onclick: close }, 'キャンセル'),
       el('button', { class: 'btn primary', type: 'button', onclick: async () => {
-        const nb = { ...S.editBoard };
-        if (!nb.kousyu) { toast('工種を選んでください'); return; }
+        if (!touched.size) { toast('変えたい項目を選んでください'); return; }
+        const nb = Object.fromEntries([...touched].flatMap(part => part.map(k => [k, S.editBoard[k]])));
+        if (touched.has(TREE_KEYS) && !nb.kousyu) { toast('工種を選んでください'); return; }
         if (S.busy) return;
         close();
         await bulkChange(can, nb, bases);
@@ -196,7 +197,7 @@ async function openBulkEditor() {
   });
 }
 async function bulkChange(list, nb, bases = new Map()) {
-  const target = list.filter(m => TREE_KEYS.some(k => (m[k] || '') !== nb[k]));
+  const target = list.filter(m => Object.keys(nb).some(k => (m[k] || '') !== nb[k]));
   if (!target.length) { toast('変わるところがありません'); return; }
   S.busy = true;
   const pg = openProgress('黒板を描き直しています');

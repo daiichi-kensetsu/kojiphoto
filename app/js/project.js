@@ -190,6 +190,7 @@ function openProjectEditor(proj, first = false) {
   setTimeout(() => iName.focus(), 120);
 }
 async function deleteProject(p) {
+  if (stillSaving()) return;
   const list = photosIn(p.id);
   const pend = list.filter(notSaved).length;
   const ok = await confirmDlg('工事の削除',

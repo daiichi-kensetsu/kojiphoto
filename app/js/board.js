@@ -119,7 +119,7 @@ function openBoardEditor() {
 async function pickField(k) {
   const B = curB();
   const v = await openPicker({ title: FIELD_LABELS[k] + 'を選ぶ', options: optionsFor(k), value: B[k], kind: k === 'contractor' ? null : k });
-  if (v === null) return;
+  if (v === null) return false;
   B[k] = v;
   let next = null;
   if (k === 'kousyu') {
@@ -137,6 +137,7 @@ async function pickField(k) {
     renderCamBars();
   }
   if (next) await pickField(next); // 工種→種別→細別を続けて選べる
+  return true; // 選んだ（やめたときは false）
 }
 function openPicker({ title, options, value, kind }) {
   return new Promise(resolve => {

@@ -50,7 +50,7 @@ function zipPath(m, no, digits) {
   return `${c || 9}_${CATS[c]}/${[pad(no, digits), ...parts].join('_')}.jpg`;
 }
 async function doExport(proj, list) {
-  if (S.busy) return;
+  if (S.busy || stillSaving()) return;
   if (list.some(shared)) {
     if (!await refreshBeforeOutput(proj, list)) return;
     list = list.filter(m => S.photos.includes(m)); // ほかのパソコンで削除された写真を除く
